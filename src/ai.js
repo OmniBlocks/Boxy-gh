@@ -1156,7 +1156,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const functionCalls = [];
         const parts = [];
 
-        if (text.includes("The account behind this API key doesn't have enough credits")) {
+        if (text.includes("If this isn’t your Pollinations account")) {
           throw new Error(text);
         }
 
