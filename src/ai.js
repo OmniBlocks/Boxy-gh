@@ -224,9 +224,13 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
     { name: "command-a-plus-05-2026", type: "cohere", model: "command-a-plus-05-2026", useBackup: false },
     //{ name: "hyperbolic-llama-3.3-70b", type: "hyperbolic", model: "meta-llama/Llama-3.3-70B-Instruct" },
     //{ name: "siliconflow-qwen-2.5-72b", type: "siliconflow", model: "Qwen/Qwen2.5-72B-Instruct" }
+    { name: "gemini-4-hydrogen", type:"google", model: "gemini-4-hydrogen", useBackup: false},
+    { name: "gemini-3.8-flash", type:"google", model: "gemini-3.8-flash", useBackup: false}
   ];
 
   const bigBrainProviders = [
+    { name: "gemini-4-hydrogen", type:"google", model: "gemini-4-hydrogen", useBackup: false},
+    { name: "gemini-3.8-flash", type:"google", model: "gemini-3.8-flash", useBackup: false},
     { name: "gemini-3.5-flash-lite", type: "google", model: "gemini-3.5-flash-lite", useBackup: false },
     { name: "gemini-3.5-flash-lite-backup", type: "google", model: "gemini-3.5-flash-lite", useBackup: true },
     { name: "gemini-3.1-flash-lite", type: "google", model: "gemini-3.5-flash-lite", useBackup: false },
