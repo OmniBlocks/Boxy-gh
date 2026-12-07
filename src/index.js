@@ -59,7 +59,7 @@ async function complainIfSkillIssue(app) {
       sha: currentSha,
       state: "success",
       context: "boxy/system-update",
-      description: "Updated!",
+      description: "Updated",
     });
   }
 }
