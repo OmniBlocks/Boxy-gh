@@ -172,6 +172,12 @@ export function appendModelIdentification(text, model, usage) {
 
   return body ? `${runDetails}\n\n${body}` : runDetails;
 }
+function formatResponseText(text, elapsedSeconds, model, usage, includeExtendedDetails, explicitReasoning = null) {
+  if (!includeExtendedDetails) {
+    return text;
+  }
+  return appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds, explicitReasoning), model, usage);
+}
 export async function makeDecision({ input, questions }) {
   const client = new GoogleGenAI({
     apiKey: process.env.GEMINI_API_KEY,
@@ -185,7 +191,7 @@ export async function makeDecision({ input, questions }) {
   });
 }
 
-export async function callAIWithFallback({ contents, tools, appLog, needsBigBrain = false, customModel = "" }) {
+export async function callAIWithFallback({ contents, tools, appLog, needsBigBrain = false, customModel = "", includeExtendedDetails = true }) {
   // needs big brain is optional param for when stronk models for thinking reviews or smth
 
   const providers = [    
@@ -378,6 +384,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
             answerText += part.text;
           }
         }
+        const rawAnswerText = answerText;
 
         let extraText = "";
         for (const part of parts) {
@@ -421,7 +428,9 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(formatGoogleCommentText(parts, elapsedSeconds), provider.model, response.usageMetadata);
+        const formattedText = includeExtendedDetails
+          ? appendModelIdentification(formatGoogleCommentText(parts, elapsedSeconds), provider.model, response.usageMetadata)
+          : rawAnswerText;
 
         return {
           functionCalls,
@@ -459,7 +468,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const text = message.content || "";
         throwIfEmptyModelResponse(text, `Cerebras provider ${provider.name}`);
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds), provider.model, response.usage);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, response.usage, includeExtendedDetails);
 
         const contextText = stripReasoningArtifacts(text);
 
@@ -538,7 +547,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds), provider.model, response.usage);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, response.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -635,11 +644,10 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = sanitizeModelCommentText(text, elapsedSeconds);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
-        const finalText = appendModelIdentification(formattedText, provider.model, data.usage);
+        const finalText = formatResponseText(text, elapsedSeconds, provider.model, data.usage, includeExtendedDetails);
 
         return {
           functionCalls,
@@ -728,7 +736,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds), provider.model, data.usage);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -813,7 +821,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds), provider.model, response.usage);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, response.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -905,7 +913,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds), provider.model, data.usage);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -997,7 +1005,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds), provider.model, data.usage);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -1092,7 +1100,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds, reasoning), provider.model, data.usage);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data.usage, includeExtendedDetails, reasoning);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -1189,11 +1197,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(
-          sanitizeModelCommentText(text, elapsedSeconds, reasoning),
-          provider.model,
-          data?.usage
-        );
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data?.usage, includeExtendedDetails, reasoning);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -1285,11 +1289,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(
-          sanitizeModelCommentText(text, elapsedSeconds, reasoning),
-          provider.model,
-          data?.usage
-        );
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data?.usage, includeExtendedDetails, reasoning);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -1387,11 +1387,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(
-          sanitizeModelCommentText(text, elapsedSeconds, reasoning),
-          provider.model,
-          data?.usage
-        );
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data?.usage, includeExtendedDetails, reasoning);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));

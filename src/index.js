@@ -911,12 +911,15 @@ export default (app, { addHandler }) => {
       if (!req.body || Object.keys(req.body).length === 0) {
         return res.status(400).json({ error: "Your request is empty!" });
       }
-      const { contents, customModel } = req.body;
+      const { contents, customModel, includeExtendedDetails = true } = req.body;
       if (!contents || !Array.isArray(contents)) {
         return res.status(400).json({ error: "Invalid request body. 'contents' must be an array." });
       }
       if (customModel && typeof customModel !== "string") {
         return res.status(400).json({ error: "Invalid request body. 'customModel' must be a string." });
+      }
+      if (typeof includeExtendedDetails !== "boolean") {
+        return res.status(400).json({ error: "Invalid request body. 'includeExtendedDetails' must be a boolean." });
       }
       
       app.log.info("Received request to /llm endpoint with contents:", contents);
@@ -931,7 +934,8 @@ export default (app, { addHandler }) => {
         // no tools
         tools: [],
         appLog: app.log,
-        customModel: customModel || ""
+        customModel: customModel || "",
+        includeExtendedDetails
       });
 
       if (!res.headersSent) {
