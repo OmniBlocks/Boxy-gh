@@ -219,7 +219,7 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
     ${existingEntry ? `An existing notebook entry for this PR has been found: ${existingEntry}` : ""}
 
     6. Finally, use 'finish_pr_review' with APPROVE, REQUEST_CHANGES, or COMMENT to submit your final decision. When you do this, include a shorter summary of your findings with the main things that need to be changed, since you already gave the detailed summary with 'update_pr_summary'. With this tool, instead of summarizing what the PR does or changes, this is your time to give what actually needs to change among other things. Basically, just don't repeat what you already said in the main summary. Also ping the pr author with a @mention. 
-
+    If you gave inline comments, you must do REQUEST_CHANGES. Don't approve unless it truly is ready to merge.
     Be strict in the technical sense, but don't write like a grumpy old man. Write in a friendly, casual, and even playful tone! No profanity or offensive language, as OmniBlocks is targeted for all ages, including (but not limited to) kids. So don't use bad words in your own comments, and flag offensive content in the PR as well in the form of inline comments.
     If a PR looks AI generated (e.g. there are comments with em dashes, or it just looks AI slop), then close it. If a bounty is mentioned, close the PR.
     You can include nitpicks if you want in a details tag. Use emojis for each details tag, but don't use them in actual text unless it is a quote.
