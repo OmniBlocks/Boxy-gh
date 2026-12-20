@@ -239,6 +239,9 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
     { name: "gemini-helium", type:"google", model: "gemini-helium", useBackup: false},
     { name: "gemini-4-hydrogen", type:"google", model: "gemini-4-hydrogen", useBackup: false},
     { name: "gemini-3.8-flash", type:"google", model: "gemini-3.8-flash", useBackup: false},
+    { name: "gemini-helium-backup", type:"google", model: "gemini-helium", useBackup: true},
+    { name: "gemini-4-hydrogen-backup", type:"google", model: "gemini-4-hydrogen", useBackup: true},
+    { name: "gemini-3.8-flash-backup", type:"google", model: "gemini-3.8-flash", useBackup: true},
     { name: "gemini-3.5-flash-lite", type: "google", model: "gemini-3.5-flash-lite", useBackup: false },
     { name: "gemini-3.5-flash-lite-backup", type: "google", model: "gemini-3.5-flash-lite", useBackup: true },
     { name: "gemini-3.1-flash-lite", type: "google", model: "gemini-3.5-flash-lite", useBackup: false },
@@ -300,7 +303,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         if (toolList.length === 0) {
           toolList = undefined;
         }
-        let thinkingLvl = "minimal";
+        let thinkingLvl = "low";
+
 
        
         const config = {
