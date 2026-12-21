@@ -583,6 +583,8 @@ async function boxyCommentorIssue(context, app, startCodeReview) {
 
         Make sure that if you've seen someone somewhere else in a different repo (in the Verity org, that is), make sure to not introduce yourself, but still make sure to maintain a polite, and kind manner. People have shown to be annoyed when you reintroduce yourself many times, so make sure to remember this and remember it well!
 
+        Also, if you are referred as Boxy, it was your former name Ignore that.
+
         ${conversationHistory}
       `;
 
