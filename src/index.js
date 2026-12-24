@@ -3,7 +3,7 @@ import { EventEmitter } from "events";
 import fs from "fs/promises";
 import { loadNotebook, loadTodoList, loadReviews, loadStickyNotes, REVERT_FILE } from "./fs.js";
 import { callAIWithFallback, makeDecision } from "./ai.js";
-import { executeTool, boxyWebhookTools, boxyBackgroundTools, prependActivityLog, stripRunDetails, getMentionHandle, createImageTurnState, handleToolResultForTurn } from "./tools.js";
+import { executeTool, boxyWebhookTools, boxyBackgroundTools, prependActivityLog, stripRunDetails, getMentionHandle, createImageTurnState, handleToolResultForTurn, recordThought, buildWorkingComment } from "./tools.js";
 import { triggerCodeReview, handleWorkflowCompleted, handleReviewCommentReply } from './review.js';
 import express from "express";
 const workflowEvents = new EventEmitter();
@@ -224,11 +224,44 @@ async function startBackgroundQueue(app) {
         app.log.info(`Background Queue grabbed task ${taskId}: ${task.title}`);
 
         let loopCount = 0;
-        try {
+        const activityLog = [];
+        const imageState = createImageTurnState();
+        const taskStartedAt = Date.now();
+        let statusCommentId = null;
         let bgContext = null;
+        const taskIssueNumber = task.sourceIssueNumber || null;
+        const updateStatusComment = async (opts) => {
+          if (!taskIssueNumber || !bgContext) return;
+          const body = buildWorkingComment({
+            title: task.title,
+            startedAt: taskStartedAt,
+            activityLog,
+            ...opts
+          });
+          try {
+            if (!statusCommentId) {
+              const created = await bgContext.octokit.rest.issues.createComment({
+                owner: bgContext.repo().owner,
+                repo: bgContext.repo().repo,
+                issue_number: taskIssueNumber,
+                body
+              });
+              statusCommentId = created.data.id;
+            } else {
+              await bgContext.octokit.rest.issues.updateComment({
+                owner: bgContext.repo().owner,
+                repo: bgContext.repo().repo,
+                comment_id: statusCommentId,
+                body
+              });
+            }
+          } catch (err) {
+            app.log.warn(`Failed to update background status comment: ${err.message}`);
+          }
+        };
+        try {
         const taskRepoOwner = task.sourceRepoOwner || null;
         const taskRepoName = task.sourceRepoName || null;
-        const taskIssueNumber = task.sourceIssueNumber || null;
         const installationId = task.sourceInstallationId || null;
 
         if (installationId) {
@@ -257,6 +290,8 @@ async function startBackgroundQueue(app) {
         if (!bgContext) {
           throw new Error("No GitHub installation is available for this background task.");
         }
+
+        await updateStatusComment({ status: "working", step: 0 });
 
         if (bgContext) {
           const issueContextLine = taskIssueNumber
@@ -290,9 +325,8 @@ async function startBackgroundQueue(app) {
           let response = await callAIWithFallback({
             contents: conversationTurns, tools: boxyBackgroundTools, appLog: app.log
           });
+          recordThought(activityLog, response);
 
-          const activityLog = [];
-          const imageState = createImageTurnState();
           while (loopCount < 150) {
             // If the model tried to just talk using text instead of calling a tool
             if (!response.functionCalls || response.functionCalls.length === 0) {
@@ -301,6 +335,7 @@ async function startBackgroundQueue(app) {
               // Check if it actually completed the task before it started chatting
               if (currentList[taskId] && !currentList[taskId].completed) {
                 app.log.info(`Boxy output text without completing task ${taskId}. Nudging it...`);
+                await updateStatusComment({ status: "working", step: loopCount });
                 
                 conversationTurns.push(response.candidates[0].content);
                 conversationTurns.push({
@@ -312,6 +347,7 @@ async function startBackgroundQueue(app) {
                 response = await callAIWithFallback({
                   contents: conversationTurns, tools: boxyBackgroundTools, appLog: app.log
                 });
+                recordThought(activityLog, response);
                 
                 loopCount++;
                 continue;
@@ -326,6 +362,11 @@ async function startBackgroundQueue(app) {
 
             loopCount++;
             const call = response.functionCalls[0];
+            await updateStatusComment({
+              status: "working",
+              step: loopCount,
+              currentCall: call
+            });
 
             if (call.name === "create_comment" && call.args?.body) {
               call.args.body = prependActivityLog(call.args.body, activityLog);
@@ -344,12 +385,14 @@ async function startBackgroundQueue(app) {
             response = await callAIWithFallback({
               contents: conversationTurns, tools: boxyBackgroundTools, appLog: app.log
             });
+            recordThought(activityLog, response);
           }
         }
         const latestTodoList = await loadTodoList();
         if (loopCount >= 150 && latestTodoList[taskId] && !latestTodoList[taskId].completed) {
           throw new Error("Background task exceeded the 150-step limit.");
         }
+        await updateStatusComment({ status: "done", step: loopCount });
         } catch (taskError) {
           app.log.error(`Background task ${taskId} failed: ${taskError.message}`);
           const retryList = await loadTodoList();
@@ -362,6 +405,11 @@ async function startBackgroundQueue(app) {
             }
             await saveTodoList(retryList);
           }
+          await updateStatusComment({
+            status: "failed",
+            step: loopCount,
+            errorMessage: taskError.message
+          });
         }
       }
     } catch (err) {
@@ -627,15 +675,16 @@ async function boxyCommentorIssue(context, app, startCodeReview) {
       let conversationTurns = [{ role: "user", parts: [{ text: systemPrompt }] }];
       app.log.info(conversationTurns);
 
+      const activityLog = [];
+      const imageState = createImageTurnState();
       let response = await callAIWithFallback({
         contents: conversationTurns,
         tools: boxyWebhookTools,
         appLog: app.log
       });
+      recordThought(activityLog, response);
 let loopCount = 0;
       const MAX_LOOPS = 10;
-      const activityLog = [];
-      const imageState = createImageTurnState();
       let hasReflected = false;
       app.log.info(conversationTurns);
 
@@ -677,6 +726,7 @@ let loopCount = 0;
               tools: boxyWebhookTools,
               appLog: app.log
             });
+            recordThought(activityLog, response);
           } catch (e) {
             app.log.warn(`AI request failed after tool ${call.name}: ${e.message}; retrying once.`);
             await new Promise(resolve => setTimeout(resolve, 5000));
@@ -685,6 +735,7 @@ let loopCount = 0;
               tools: boxyWebhookTools,
               appLog: app.log
             });
+            recordThought(activityLog, response);
           }
 
           const finalTime = performance.now() - startTime;
@@ -701,6 +752,7 @@ let loopCount = 0;
             contents: conversationTurns,
             appLog: app.log
           });
+          recordThought(activityLog, response);
         }
         
         if (!response.text) {
@@ -728,6 +780,7 @@ let loopCount = 0;
           tools: boxyWebhookTools,
           appLog: app.log
         });
+        recordThought(activityLog, response);
         
       }
 

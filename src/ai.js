@@ -113,6 +113,23 @@ export function sanitizeModelCommentText(text, elapsedSeconds, explicitReasoning
 
   return cleanedText ? `${details}\n\n${cleanedText}` : details;
 }
+export function extractReasoningText(text, explicitReasoning = null) {
+  const chunks = [];
+  if (explicitReasoning && String(explicitReasoning).trim()) {
+    chunks.push(String(explicitReasoning).trim());
+  }
+  const sourceText = text || "";
+  sourceText
+    .replace(/<think>([\s\S]*?)<\/think>/gi, (_, t) => {
+      if (t.trim()) chunks.push(t.trim());
+      return "";
+    })
+    .replace(/<think>([\s\S]*)$/gi, (_, t) => {
+      if (t.trim()) chunks.push(t.trim());
+      return "";
+    });
+  return chunks.join("\n\n").trim();
+}
 export function stripReasoningArtifacts(text) {
   return (text || "")
     .replace(/<think>([\s\S]*?)<\/think>/gi, "")
@@ -439,6 +456,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
+        const thought = parts
+          .filter(part => part && part.thought && part.text)
+          .map(part => part.text.trim())
+          .filter(Boolean)
+          .join("\n\n");
         const formattedText = includeExtendedDetails
           ? appendModelIdentification(formatGoogleCommentText(parts, elapsedSeconds), provider.model, response.usageMetadata)
           : rawAnswerText;
@@ -453,7 +475,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               }
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: response.usageMetadata || null
         };
       }
       if (provider.type === "cerebras") {
@@ -479,6 +505,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const text = message.content || "";
         throwIfEmptyModelResponse(text, `Cerebras provider ${provider.name}`);
         const elapsedSeconds = getElapsedSeconds(startTime);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
         const formattedText = formatResponseText(text, elapsedSeconds, provider.model, response.usage, includeExtendedDetails);
 
         const contextText = stripReasoningArtifacts(text);
@@ -493,7 +520,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               }
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: response.usage || null
         };
       } 
       if (provider.type === "groq") {
@@ -558,6 +589,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
         const formattedText = formatResponseText(text, elapsedSeconds, provider.model, response.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
@@ -574,7 +606,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: response.usage || null
         };
       }
 
@@ -656,6 +692,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -672,7 +709,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: finalText
+          text: finalText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
         };
       }
 
@@ -749,6 +790,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
         const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
@@ -765,7 +807,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
         };
       }
 
@@ -834,6 +880,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
         const formattedText = formatResponseText(text, elapsedSeconds, provider.model, response.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
@@ -850,7 +897,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: response.usage || null
         };
       }
 
@@ -927,6 +978,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
         const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
@@ -943,7 +995,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
         };
       }
 
@@ -1020,6 +1076,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
         const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
@@ -1036,7 +1093,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
         };
       }
 
@@ -1116,6 +1177,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
         const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data.usage, includeExtendedDetails, reasoning);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
@@ -1132,7 +1194,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
         };
       }
 
@@ -1214,6 +1280,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
         const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data?.usage, includeExtendedDetails, reasoning);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
@@ -1230,7 +1297,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
         }; 
       } 
       if (provider.type === "ollama") {
@@ -1307,6 +1378,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
         const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data?.usage, includeExtendedDetails, reasoning);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
@@ -1325,7 +1397,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
                 : choice.finish_reason
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
         };
       }
   
@@ -1406,6 +1482,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
         const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data?.usage, includeExtendedDetails, reasoning);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
@@ -1424,7 +1501,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
                 : choice.finish_reason
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
         };
       }
     } catch (err) {

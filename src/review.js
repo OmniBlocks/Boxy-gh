@@ -1,7 +1,7 @@
 import AdmZip from 'adm-zip';
 import { callAIWithFallback } from './ai.js';
 import { loadReviews, saveReviews, loadNotebook, loadTodoList, loadStickyNotes, reviewKey } from './fs.js';
-import { boxyReviewTools, executeTool, boxyWebhookTools, prependActivityLog, stripRunDetails, getMentionHandle, createImageTurnState, handleToolResultForTurn } from './tools.js';
+import { boxyReviewTools, executeTool, boxyWebhookTools, prependActivityLog, stripRunDetails, getMentionHandle, createImageTurnState, handleToolResultForTurn, recordThought } from './tools.js';
 
 const TEXT_ONLY_FILE_RE = /\.(txt|md|markdown|ya?ml)$/i;
 const TINY_DIFF_LINE_THRESHOLD = 100;
@@ -435,6 +435,7 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
     const activityLog = [];
     const imageState = createImageTurnState();
     let response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain });
+    recordThought(activityLog, response);
     let loopCount = 0;
 
     while (loopCount < 65) {
@@ -451,6 +452,7 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
             conversationTurns.push({ role: "user", parts: [{ text: "7 tool calls left: call update_pr_summary and finish_pr_review now" }] });
           }
           response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain });
+          recordThought(activityLog, response);
           continue;
         }
         break;
@@ -485,6 +487,7 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
         conversationTurns.push({ role: "user", parts: [{ text: "7 tool calls left: call update_pr_summary and finish_pr_review now" }] });
       }
       response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain });
+      recordThought(activityLog, response);
     }
 
     // If the loop hit 65 turns without finish_pr_review being called, clean up cleanly
@@ -689,16 +692,17 @@ export async function handleReviewCommentReply(context, app) {
     app.log.info(systemPrompt);
     let conversationTurns = [{ role: "user", parts: [{ text: systemPrompt }] }];
 
+    const activityLog = [];
+    const imageState = createImageTurnState();
     let response = await callAIWithFallback({
       contents: conversationTurns,
       tools: boxyWebhookTools,
       appLog: app.log
     });
+    recordThought(activityLog, response);
     app.log.info(response.text);
     let loopCount = 0;
     const MAX_LOOPS = 9;
-    const activityLog = [];
-    const imageState = createImageTurnState();
 
     while (loopCount < MAX_LOOPS) {
       const modelContent = response.candidates?.[0]?.content;
@@ -750,6 +754,7 @@ export async function handleReviewCommentReply(context, app) {
         tools: boxyWebhookTools,
         appLog: app.log
       });
+      recordThought(activityLog, response);
     }
 
     if (!response.text && response.functionCalls && response.functionCalls.length > 0) {
@@ -762,6 +767,7 @@ export async function handleReviewCommentReply(context, app) {
         contents: conversationTurns,
         appLog: app.log
       });
+      recordThought(activityLog, response);
     }
 
     if (!response.text) {

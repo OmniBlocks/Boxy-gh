@@ -726,18 +726,128 @@ function sanitizeForLog(value) {
   }
 }
 
+export const BOXY_WORKING_GIF = "https://github.com/user-attachments/assets/d22fa4a4-66c5-47c4-9c72-b2d3da2bff71";
+
+function escapeTimelineHtml(text) {
+  return String(text || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+export function recordThought(activityLog, response) {
+  if (!Array.isArray(activityLog) || !response?.thought) return;
+  const trimmed = String(response.thought).trim();
+  if (!trimmed) return;
+
+  const MAX_THOUGHT_CHARS = 2500;
+  const safeThought = redactSecrets(
+    trimmed.length > MAX_THOUGHT_CHARS
+      ? trimmed.slice(0, MAX_THOUGHT_CHARS) + "\n... [thought truncated]"
+      : trimmed
+  );
+
+  activityLog.push({
+    type: "thought",
+    text: safeThought,
+    elapsedSeconds: response.elapsedSeconds || null,
+    model: response.model || null,
+  });
+}
+
 /**
- * Renders a collapsible <details> block listing every tool Boxy used,
- * with its (redacted) params and output, for inclusion in a GitHub comment.
+ * Renders a collapsible timeline of Boxy's thoughts and tool activity.
  */
 export function formatActivityLog(activityLog) {
   if (!activityLog || activityLog.length === 0) return "";
 
-  const entries = activityLog.map((entry, i) =>
-    `**${i + 1}. \`${entry.tool}\`**\n\nParams:\n\`\`\`json\n${entry.params}\n\`\`\`\n\nOutput:\n\`\`\`json\n${entry.output}\n\`\`\``
-  ).join("\n\n---\n\n");
+  const toolCount = activityLog.filter(entry => entry.type !== "thought").length;
+  const thoughtCount = activityLog.filter(entry => entry.type === "thought").length;
 
-  return `<details>\n<summary>🔧 My tool activity log (${activityLog.length} call${activityLog.length === 1 ? "" : "s"})</summary>\n\n${entries}\n\n</details>`;
+  if (toolCount === 0 && thoughtCount <= 1) return "";
+
+  const rendered = activityLog.map((entry, i) => {
+    if (entry.type === "thought") {
+      const meta = [
+        entry.elapsedSeconds ? `${entry.elapsedSeconds}s` : null,
+        entry.model || null
+      ].filter(Boolean).join(" • ");
+      const quoted = escapeTimelineHtml(entry.text)
+        .split("\n")
+        .map(line => `> ${line}`)
+        .join("\n");
+      return `**${i + 1}. 💭 Thought${meta ? ` (${meta})` : ""}**\n\n${quoted}`;
+    }
+
+    return `**${i + 1}. \`${entry.tool}\`**\n\nParams:\n\`\`\`json\n${entry.params}\n\`\`\`\n\nOutput:\n\`\`\`json\n${entry.output}\n\`\`\``;
+  });
+
+  const separator = "\n\n---\n\n";
+  const MAX_LOG_CHARS = 38000;
+  let body = rendered.join(separator);
+  if (body.length > MAX_LOG_CHARS) {
+    const omissionNotice = "*[Earlier timeline entries omitted to stay within GitHub's comment size limit]*";
+    const kept = [];
+    let total = 0;
+    const availableChars = MAX_LOG_CHARS - omissionNotice.length - separator.length;
+    for (let i = rendered.length - 1; i >= 0; i--) {
+      const addedChars = rendered[i].length + (kept.length > 0 ? separator.length : 0);
+      if (total + addedChars > availableChars) break;
+      kept.unshift(rendered[i]);
+      total += addedChars;
+    }
+    body = `${omissionNotice}${separator}${kept.join(separator)}`;
+  }
+
+  const partsSummary = [];
+  if (toolCount > 0) partsSummary.push(`${toolCount} tool call${toolCount === 1 ? "" : "s"}`);
+  if (thoughtCount > 0) partsSummary.push(`${thoughtCount} thought${thoughtCount === 1 ? "" : "s"}`);
+
+  return `<details>\n<summary>🔧 My tool activity log (${partsSummary.join(", ")})</summary>\n\n${body}\n\n</details>`;
+}
+
+export function buildWorkingComment({
+  title,
+  status = "working",
+  step = 0,
+  startedAt = Date.now(),
+  currentCall = null,
+  errorMessage = null,
+  activityLog = []
+}) {
+  const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+  const timeline = formatActivityLog(activityLog);
+
+  let header = `# <img width="50" height="40" alt="Boxy working" src="${BOXY_WORKING_GIF}" /> Working...`;
+  if (status === "done") header = ``;
+  if (status === "failed") header = ``;
+
+  const lines = [
+    "<!-- BOXY WORKING COMMENT -->",
+    header,
+    "",
+    `**Task:** ${title}`,
+    `**Progress:** Step ${step} • ${elapsed}s elapsed`
+  ];
+
+  if (status === "working" && currentCall) {
+    const previewArgs = sanitizeForLog(currentCall.args).slice(0, 600);
+    lines.push(`**Running tool:** \`${currentCall.name}\``);
+    lines.push("```json\n" + previewArgs + "\n```");
+  } else if (status === "working") {
+    const stupidEasterEgg = Math.random() < 0.01 ? "**_A person who thinks all the time has nothing to think about except thoughts._**" : "";
+    lines.push(`Thinking...${stupidEasterEgg}`);
+  }
+
+  if (status === "failed" && errorMessage) {
+    lines.push("", `**Error:** \`${redactSecrets(String(errorMessage)).slice(0, 400)}\``);
+  }
+
+  if (timeline) {
+    lines.push("", buildRunDetailsBlock([timeline]));
+  }
+
+  return lines.join("\n");
 }
 
 /**
