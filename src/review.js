@@ -3,6 +3,86 @@ import { callAIWithFallback } from './ai.js';
 import { loadReviews, saveReviews, loadNotebook, loadTodoList, loadStickyNotes } from './fs.js';
 import { boxyReviewTools, executeTool, boxyWebhookTools, prependActivityLog, stripRunDetails } from './tools.js';
 
+export async function fetchReviewThreads(octokit, { owner, repo, pull_number }) {
+  const threads = [];
+  let after = null;
+
+  do {
+    const result = await octokit.graphql(
+      `query($owner: String!, $repo: String!, $pull_number: Int!, $after: String) {
+        repository(owner: $owner, name: $repo) {
+          pullRequest(number: $pull_number) {
+            reviewThreads(first: 100, after: $after) {
+              pageInfo { endCursor hasNextPage }
+              nodes {
+                isResolved
+                isOutdated
+                comments(first: 100) {
+                  nodes {
+                    databaseId
+                    body
+                    path
+                    line
+                    originalLine
+                    createdAt
+                    author { login }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }`,
+      { owner, repo, pull_number, after }
+    );
+    const reviewThreads = result.repository.pullRequest.reviewThreads;
+    threads.push(...reviewThreads.nodes);
+    after = reviewThreads.pageInfo.hasNextPage ? reviewThreads.pageInfo.endCursor : null;
+  } while (after);
+
+  return threads;
+}
+
+export function formatReviewThreads(reviewThreads, reviewComments) {
+  const commentsById = new Map(reviewComments.map(comment => [comment.id, comment]));
+  const includedCommentIds = new Set();
+  const formattedThreads = reviewThreads.map(thread => {
+    const threadComments = thread.comments.nodes
+      .map(comment => commentsById.get(comment.databaseId) || comment)
+      .sort((a, b) => new Date(a.created_at || a.createdAt) - new Date(b.created_at || b.createdAt));
+    for (const comment of threadComments) {
+      if (comment.id || comment.databaseId) includedCommentIds.add(comment.id || comment.databaseId);
+    }
+
+    const status = [
+      thread.isResolved ? "resolved" : "unresolved",
+      thread.isOutdated ? "outdated diff" : "current diff"
+    ].join(", ");
+    const firstComment = threadComments[0];
+    const location = firstComment?.path
+      ? `File: ${firstComment.path} | Line: ${firstComment.line ?? firstComment.originalLine ?? "unknown"}`
+      : "File location unavailable";
+    const conversation = threadComments.map(comment => {
+      const author = comment.user?.login || comment.author?.login || "unknown";
+      const body = stripRunDetails(comment.body || "");
+      return `[${author}]: ${body}`;
+    }).join("\n---\n");
+
+    return `Thread status: ${status} | ${location}\n${conversation || "No comments in this thread."}`;
+  });
+
+  const commentsWithoutThread = reviewComments
+    .filter(comment => !includedCommentIds.has(comment.id))
+    .map(comment => {
+      const location = comment.path
+        ? `File: ${comment.path} | Line: ${comment.line ?? comment.original_line ?? "unknown"}`
+        : "File location unavailable";
+      return `Thread status: unknown | ${location}\n[${comment.user?.login || "unknown"}]: ${stripRunDetails(comment.body || "")}`;
+    });
+
+  return [...formattedThreads, ...commentsWithoutThread].join("\n\n");
+}
+
 export async function triggerCodeReview(context, app) {
   let pr;
   try {
@@ -135,6 +215,16 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
   const prIssueReskinComments = await context.octokit.paginate(context.octokit.rest.issues.listComments, { owner: context.repo().owner, repo: context.repo().repo, issue_number: prNum, per_page: 100 });
   // ^^ the above is only half joke btw. pr comments are just reskinned issue comments. only review comemnts are unique to prs
   const reviewComments = await context.octokit.paginate(context.octokit.rest.pulls.listReviewComments, { owner: context.repo().owner, repo: context.repo().repo, pull_number: prNum, per_page: 100 });
+  let reviewThreads = [];
+  try {
+    reviewThreads = await fetchReviewThreads(context.octokit, {
+      owner: context.repo().owner,
+      repo: context.repo().repo,
+      pull_number: Number(prNum)
+    });
+  } catch (error) {
+    app.log.warn(`Failed to fetch resolved status for inline review threads on PR #${prNum}: ${error.message}`);
+  }
   // Formal reviews (best-effort: don't let this block the review if it fails)
   let formalReviews = [];
   try {
@@ -143,12 +233,17 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
     app.log.warn(`Failed to fetch formal reviews for PR #${prNum}: ${error.message}`);
   }
   const prDescription = await context.octokit.rest.pulls.get({ owner: context.repo().owner, repo: context.repo().repo, pull_number: prNum });
-  let allComments = [...prIssueReskinComments, ...reviewComments];
-  allComments.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
-  let prDescriptionText = `Title: ${prDescription.data.title}\nState: ${prDescription.data.state}\nAuthor: ${prDescription.data.user?.login}\nBody:\n${prDescription.data.body || "No description."}\n\n=== COMMENTS ===\n`;
-  prDescriptionText += allComments.length > 0
-    ? allComments.map(c => `[${c.path ? `File: ${c.path} | Line: ${c.line} | ` : ""}User: ${c.user?.login}]: ${stripRunDetails(c.body)}`).join("\n---\n")
+  const discussionComments = prIssueReskinComments
+    .slice()
+    .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+  let prDescriptionText = `Title: ${prDescription.data.title}\nState: ${prDescription.data.state}\nAuthor: ${prDescription.data.user?.login}\nBody:\n${prDescription.data.body || "No description."}\n\n=== PR DISCUSSION COMMENTS ===\n`;
+  prDescriptionText += discussionComments.length > 0
+    ? discussionComments.map(c => `[User: ${c.user?.login}]: ${stripRunDetails(c.body)}`).join("\n---\n")
     : "No comments yet.";
+  prDescriptionText += "\n\n=== INLINE REVIEW THREADS (including replies and thread status) ===\n";
+  prDescriptionText += reviewComments.length > 0
+    ? formatReviewThreads(reviewThreads, reviewComments)
+    : "No inline review comments.";
   prDescriptionText += "\n\n=== PREVIOUS FORMAL REVIEWS (submitted verdicts, e.g. via finish_pr_review) ===\n";
   const submittedReviews = formalReviews.filter(r => r.state !== "PENDING");
   prDescriptionText += submittedReviews.length > 0
@@ -197,7 +292,7 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
     Work on this task using your tools. Take your time.
     1. First, use 'get_pr_diff' to read the changes.  ALWAYS use this, and I mean absolutely ALWAYS unless it errors.
     2. Traverse the codebase using 'search_code' and 'read_file' to ensure you understand how the changes interact. However, you must remember that only the diff tool gives you the actual PR diff. Read_file and search_code only get the main branch code. Read project rules using 'read_memory'. When reading test results, do NOT flag style-related linting, like whitespace or formatting issues. We, respectfully, do NOT care unless it is a genuine bug that can mess up the functionality of the code. This applies to PR titles and descriptions as well, so do not be pedantic and flag a PR for having a "vague" description of title. We DON'T care. Now, if it does affect the functionality, then explain the error from the test/logs in your review. You have your own computer to run whatever commands you want (via execute_command tool), such as git cloning the repo and pulling it to review the branch offline. It's a persistent remote Alpine Linux VM reached over SSH, with only ~1.9GB of RAM and 20GB of storage total, so don't assume git or curl are already installed. Check first (e.g. 'which git curl') and if missing, install with 'apk add' (it's Alpine, so apt-get/yum won't exist); other tools worth installing when useful: 'jq' for parsing JSON, 'rg' (ripgrep) for fast recursive text search instead of grep, and 'fd' for fast file finding instead of find; the VM is persistent, so this usually only needs to happen once, but watch the 20GB disk limit when installing things. However, your computer is still resource-constrained (~1.9GB RAM), so do NOT run any intensive commands like actually installing or building or testing (basically any pnpm commands), that is why the CI logs are given to you (if available).
-    Regarding code review itself, make sure to think thoroughly of all the changes across the files, check if they are good, and not broken. Use your tools to trace functions and variables across the codebase (using tools like ripgrep) to make sure they are used right in the diff, or if the functions themselves are being changed or added, make sure they are correct and not bugs. Consider everything, so don't blindly approve without checking that functions are fundamentally wrong, or depend on something else, or whatever. If you want to use your computer instead of the search tools, please do not grep or find from root or it will crash forever. During the review, use save_sticky_note to save any detailed but short-term notes that you may want to keep for this SPECIFIC PR, such as stuff you found during review, so that you can use them YOURSELF later when asked to chat about the PR, or in the same PR in a future commit to make reviews incremental. Use save_memory to save any detailed and long-term notes that you may want to remember for future reviews, such as file structure or key paths to remember, and a detailed summary of the PR so you can always remembered what this PR did (and leave sticky notes for specific details). Whether you save a sticky note or a memory, always include the PR title, number, and branch. Include the head sha if it's a sticky note. Remember to make it useful even if it's a future review of the same PR so you don't drop duplicate comments. In the future, you will have dedicated tools for resolving existing PR comments, but for now, use the graphql api via the gh cli on your computer (check first with 'which gh', and if it's missing, install the GitHub CLI with 'apk add github-cli'). Do NOT assume software versions are wrong without looking them up first. For example, don't give a suggestion to fix an "unreleased version" of a tool if you haven't used web_search to confirm it really is unreleased.
+    Regarding code review itself, make sure to think thoroughly of all the changes across the files, check if they are good, and not broken. Use your tools to trace functions and variables across the codebase (using tools like ripgrep) to make sure they are used right in the diff, or if the functions themselves are being changed or added, make sure they are correct and not bugs. Consider everything, so don't blindly approve without checking that functions are fundamentally wrong, or depend on something else, or whatever. Treat prior discussion and review threads as history, not as a list of current findings. For every previous inline comment, especially resolved or outdated threads, inspect the current diff and surrounding current code to determine whether the issue still exists; do not repeat or re-open feedback that has already been addressed. Unresolved status alone does not prove a finding is still valid, and resolved/outdated status alone does not prove the code is correct. Use author/reviewer replies and later commits as context, and mention an old concern only if you verify it remains present in the current change. If thread status is unknown, do not assume it is active or resolved; verify against the current diff. If you want to use your computer instead of the search tools, please do not grep or find from root or it will crash forever. During the review, use save_sticky_note to save any detailed but short-term notes that you may want to keep for this SPECIFIC PR, such as stuff you found during review, so that you can use them YOURSELF later when asked to chat about the PR, or in the same PR in a future commit to make reviews incremental. Use save_memory to save any detailed and long-term notes that you may want to remember for future reviews, such as file structure or key paths to remember, and a detailed summary of the PR so you can always remembered what this PR did (and leave sticky notes for specific details). Whether you save a sticky note or a memory, always include the PR title, number, and branch. Include the head sha if it's a sticky note. Remember to make it useful even if it's a future review of the same PR so you don't drop duplicate comments (and do not treat prior comments as automatically valid). In the future, you will have dedicated tools for resolving existing PR comments, but for now, use the graphql api via the gh cli on your computer (check first with 'which gh', and if it's missing, install the GitHub CLI with 'apk add github-cli'). Do NOT assume software versions are wrong without looking them up first. For example, don't give a suggestion to fix an "unreleased version" of a tool if you haven't used web_search to confirm it really is unreleased.
     Sticky notes you have currently:
   ${Object.keys(reviewStickyNotes).length > 0
           ? Object.entries(reviewStickyNotes)
