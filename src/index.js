@@ -228,8 +228,29 @@ async function startBackgroundQueue(app) {
         const imageState = createImageTurnState();
         const taskStartedAt = Date.now();
         let statusCommentId = null;
+        let finalReportPosted = false;
         let bgContext = null;
         const taskIssueNumber = task.sourceIssueNumber || null;
+
+        const deleteStatusComment = async () => {
+          if (!statusCommentId || !bgContext) return false;
+          try {
+            await bgContext.octokit.rest.issues.deleteComment({
+              owner: bgContext.repo().owner,
+              repo: bgContext.repo().repo,
+              comment_id: statusCommentId
+            });
+            statusCommentId = null;
+            return true;
+          } catch (err) {
+            if (err.status === 404) {
+              statusCommentId = null;
+              return true;
+            }
+            app.log.warn(`Failed to delete background status comment: ${err.message}`);
+            return false;
+          }
+        };
         const updateStatusComment = async (opts) => {
           if (!taskIssueNumber || !bgContext) return;
           const body = buildWorkingComment({
@@ -374,6 +395,13 @@ async function startBackgroundQueue(app) {
 
             const toolResult = await executeTool(call, bgContext, app, activityLog, task.sourceAuthorRole || "NONE");
 
+            if (
+              call.name === "create_comment" &&
+              !toolResult?.error &&
+              Number(call.args?.issue_number) === Number(taskIssueNumber)
+            ) {
+              finalReportPosted = true;
+            }
             conversationTurns.push(response.candidates[0].content);
             const responseParts = [];
             handleToolResultForTurn(call, toolResult, responseParts, imageState);
@@ -392,7 +420,14 @@ async function startBackgroundQueue(app) {
         if (loopCount >= 150 && latestTodoList[taskId] && !latestTodoList[taskId].completed) {
           throw new Error("Background task exceeded the 150-step limit.");
         }
-        await updateStatusComment({ status: "done", step: loopCount });
+        if (finalReportPosted) {
+          const deleted = await deleteStatusComment();
+          if (!deleted) {
+            await updateStatusComment({ status: "done", step: loopCount });
+          }
+        } else {
+          await updateStatusComment({ status: "done", step: loopCount });
+        }
         } catch (taskError) {
           app.log.error(`Background task ${taskId} failed: ${taskError.message}`);
           const retryList = await loadTodoList();
