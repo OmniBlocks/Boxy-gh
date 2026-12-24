@@ -3,7 +3,7 @@ import { EventEmitter } from "events";
 import fs from "fs/promises";
 import { loadNotebook, loadTodoList, loadReviews, loadStickyNotes, REVERT_FILE } from "./fs.js";
 import { callAIWithFallback, makeDecision } from "./ai.js";
-import { executeTool, boxyWebhookTools, boxyBackgroundTools, prependActivityLog, stripRunDetails } from "./tools.js"; 
+import { executeTool, boxyWebhookTools, boxyBackgroundTools, prependActivityLog, stripRunDetails, getMentionHandle } from "./tools.js";
 import { triggerCodeReview, handleWorkflowCompleted, handleReviewCommentReply } from './review.js';
 import express from "express";
 const workflowEvents = new EventEmitter();
@@ -66,28 +66,44 @@ async function complainIfSkillIssue(app) {
 }
 
 export async function labelIssue(context, label) {
+  const issueNumber =
+    context.payload?.issue?.number ||
+    context.payload?.pull_request?.number ||
+    context.issueNumber;
+  if (!issueNumber) {
+    return { error: "No issue or PR number available in this context." };
+  }
+
   try {
     await context.octokit.rest.issues.addLabels({
       owner: context.repo().owner,
       repo: context.repo().repo,
-      issue_number: context.payload.issue.number,
+      issue_number: issueNumber,
       labels: [label],
     });
     return { status: "success", message: `Label '${label}' added to the issue.` };
   } catch (error) {
     // TUCNWUVI NGIUCG FNVIPU GHBSIVUEVBIPVUGFH GFDIUPBH
-    context.log.error(`Failed to add label '${label}' to issue #${context.payload.issue.number}:`, error);
+    context.log.error(`Failed to add label '${label}' to issue #${issueNumber}:`, error);
     return { error: `Failed to add label '${label}': ${error.message}. The label was NOT added. Do not tell anyone it was. This usually means the label doesn't exist on this repo yet, so check your notebook entry on approved labels, or ask a maintainer to create it first.` };
   }
 }
 
 export async function issueCloseOrOpen(context, state, state_reason = null) {
+  const issueNumber =
+    context.payload?.issue?.number ||
+    context.payload?.pull_request?.number ||
+    context.issueNumber;
+  if (!issueNumber) {
+    return { error: "No issue or PR number available in this context." };
+  }
+
   try {
     const { owner, repo } = context.repo();
     const updateParams = {
       owner,
       repo,
-      issue_number: context.payload.issue.number,
+      issue_number: issueNumber,
       state: state,  
     };
  
@@ -207,6 +223,8 @@ async function startBackgroundQueue(app) {
         const [taskId, task] = pendingTasks[0];
         app.log.info(`Background Queue grabbed task ${taskId}: ${task.title}`);
 
+        let loopCount = 0;
+        try {
         let bgContext = null;
         const taskRepoOwner = task.sourceRepoOwner || null;
         const taskRepoName = task.sourceRepoName || null;
@@ -234,6 +252,10 @@ async function startBackgroundQueue(app) {
               log: app.log
             };
           }
+        }
+
+        if (!bgContext) {
+          throw new Error("No GitHub installation is available for this background task.");
         }
 
         if (bgContext) {
@@ -270,7 +292,6 @@ async function startBackgroundQueue(app) {
           });
 
           const activityLog = [];
-          let loopCount = 0;
           while (loopCount < 150) {
             // If the model tried to just talk using text instead of calling a tool
             if (!response.functionCalls || response.functionCalls.length === 0) {
@@ -309,7 +330,7 @@ async function startBackgroundQueue(app) {
               call.args.body = prependActivityLog(call.args.body, activityLog);
             }
 
-            const toolResult = await executeTool(call, bgContext, app, activityLog);
+            const toolResult = await executeTool(call, bgContext, app, activityLog, task.sourceAuthorRole || "NONE");
 
             conversationTurns.push(response.candidates[0].content);
             conversationTurns.push({
@@ -320,6 +341,23 @@ async function startBackgroundQueue(app) {
             response = await callAIWithFallback({
               contents: conversationTurns, tools: boxyBackgroundTools, appLog: app.log
             });
+          }
+        }
+        const latestTodoList = await loadTodoList();
+        if (loopCount >= 150 && latestTodoList[taskId] && !latestTodoList[taskId].completed) {
+          throw new Error("Background task exceeded the 150-step limit.");
+        }
+        } catch (taskError) {
+          app.log.error(`Background task ${taskId} failed: ${taskError.message}`);
+          const retryList = await loadTodoList();
+          const failedTask = retryList[taskId];
+          if (failedTask && !failedTask.completed) {
+            failedTask.attempts = (Number(failedTask.attempts) || 0) + 1;
+            if (failedTask.attempts >= 3 || loopCount >= 150) {
+              failedTask.completed = true;
+              failedTask.failed = true;
+            }
+            await saveTodoList(retryList);
           }
         }
       }
@@ -368,10 +406,6 @@ async function boxyCommentorIssue(context, app, startCodeReview) {
   const isComment = isIssueComment || isDiscussion;
   const { owner: currentOwner, repo: currentRepo } = context.repo();
   
-  const mentionHandles = ["@OmniBlocks/boxy", "@BoxyCPU", `@${currentOwner}/boxy`, "@boxycpu"];
-  // i'm NOT  refactoring the code to loop through mentionhandles every time lol
-  
-
   const author = isComment
     ? context.payload.comment.user.login
     : context.payload.issue.user.login;
@@ -387,7 +421,7 @@ async function boxyCommentorIssue(context, app, startCodeReview) {
     ? context.payload.comment.body
     : context.payload.issue.body || "";
 
-  let mentionHandle = mentionHandles.find(item => textBody.includes(item)) || process.env.BOXY_MENTION_HANDLE || "@OmniBlocks/boxy";
+  const mentionHandle = getMentionHandle(textBody, currentOwner);
 
   if (authorType === "Bot" || author.includes("[bot]")) {
     return;
@@ -500,6 +534,7 @@ async function boxyCommentorIssue(context, app, startCodeReview) {
       if (!isBusy) {
         const reviews = await loadReviews();
         if (Object.keys(reviews).length > 0) { 
+          isBusy = true;
         }
       }
       const systemPrompt = `
@@ -598,56 +633,56 @@ let loopCount = 0;
       const MAX_LOOPS = 10;
       const activityLog = [];
       let hasReflected = false;
-      let msToWait = 500;
       app.log.info(conversationTurns);
 
       while (true) { 
         while (response.functionCalls && response.functionCalls.length > 0 && loopCount < MAX_LOOPS) {     
-          try {
-            const startTime = performance.now();
-            loopCount++;
-            const call = response.functionCalls[0];
-            app.log.info(`Boxy requested tool: ${call.name} with args: ${JSON.stringify(call.args)}`);
+          const startTime = performance.now();
+          loopCount++;
+          const call = response.functionCalls[0];
+          app.log.info(`Boxy requested tool: ${call.name} with args: ${JSON.stringify(call.args)}`);
 
-            const toolResult = await executeTool(call, context, app, activityLog, authorRole);
+          const toolResult = await executeTool(call, context, app, activityLog, authorRole);
 
-            conversationTurns.push(response.candidates[0].content);
+          conversationTurns.push(response.candidates[0].content);
 
-            if (loopCount == 8) {
-              conversationTurns.push({
-                role: "user",
-                parts: [{ text: "(system) You have made 8 tool calls in a row. Are you sure this isn't something best to be saved for later in the todo list? " }]
-              });
-            }
-            if (loopCount >= 9) {
-              conversationTurns.push({
-                role: "user",
-                parts: [{ text: "(system) You have made over 9 tool calls in a row. You only have 1 left before you hit the limit! " }]
-              });
-            }
-
+          if (loopCount == 8) {
             conversationTurns.push({
               role: "user",
-              parts: [{ functionResponse: { name: call.name, response: toolResult, id: call.id } }]
+              parts: [{ text: "(system) You have made 8 tool calls in a row. Are you sure this isn't something best to be saved for later in the todo list? " }]
             });
+          }
+          if (loopCount >= 9) {
+            conversationTurns.push({
+              role: "user",
+              parts: [{ text: "(system) You have made over 9 tool calls in a row. You only have 1 left before you hit the limit! " }]
+            });
+          }
 
-            app.log.info("Sending tool results back to Gemini...");
+          conversationTurns.push({
+            role: "user",
+            parts: [{ functionResponse: { name: call.name, response: toolResult, id: call.id } }]
+          });
+
+          app.log.info("Sending tool results back to Gemini...");
+          try {
             response = await callAIWithFallback({
               contents: conversationTurns,
               tools: boxyWebhookTools,
               appLog: app.log
             });
-
-            const endTime = performance.now();
-            const finalTime = endTime - startTime;
-
-            // Wait only for the amount we actually need to.
-            if (finalTime < msToWait) await new Promise(resolve => setTimeout(resolve, msToWait - finalTime));
           } catch (e) {
-            // Try desperately one more time if the API has terrible ratelimits for some reason, or if it errored.
-            if (msToWait === 5000) throw e;
-            msToWait = 5000;
+            app.log.warn(`AI request failed after tool ${call.name}: ${e.message}; retrying once.`);
+            await new Promise(resolve => setTimeout(resolve, 5000));
+            response = await callAIWithFallback({
+              contents: conversationTurns,
+              tools: boxyWebhookTools,
+              appLog: app.log
+            });
           }
+
+          const finalTime = performance.now() - startTime;
+          if (finalTime < 500) await new Promise(resolve => setTimeout(resolve, 500 - finalTime));
         }
         
         if (!response.text && response.functionCalls && response.functionCalls.length > 0) {
@@ -754,36 +789,9 @@ export default (app, { addHandler }) => {
   startBackgroundQueue(app);
   complainIfSkillIssue(app);
 
-  async function preparePrContainer(context) {
-    try {
-      const pr = context.payload.pull_request;
-      if (!pr) return;
-      const repoCloneUrl = context.payload.repository?.clone_url;
-      if (!repoCloneUrl) return;
-      const key = `pr-${pr.number}`;
-      const result = await createBoxyContainer(key, repoCloneUrl, pr.head.ref);
-      app.log.info(`Boxy container ready for ${key}: ${result.containerName} reused=${result.reused}`);
-    } catch (error) {
-      app.log.error(`Failed to prepare Boxy container for PR #${context.payload.pull_request?.number}: ${error.message}`);
-    }
-  }
-
-  async function cleanupPrContainer(context) {
-    try {
-      const pr = context.payload.pull_request;
-      if (!pr) return;
-      const key = `pr-${pr.number}`;
-      const destroyed = await destroyBoxyContainer(key);
-      app.log.info(`Boxy container cleanup for ${key}: destroyed=${destroyed}`);
-    } catch (error) {
-      app.log.error(`Failed to clean up Boxy container for PR #${context.payload.pull_request?.number}: ${error.message}`);
-    }
-  }
-
   async function startCodeReview(context, app) {
     try {
-      await preparePrContainer(context);
-      triggerCodeReview(context, app);
+      await triggerCodeReview(context, app);
     } catch (error) {
       app.log.error("ERROR inside code review processing block:", error.message);
       try {
@@ -803,10 +811,6 @@ export default (app, { addHandler }) => {
   });
 
   app.on(["pull_request.opened", "pull_request.synchronize", "pull_request.reopened"], async (context) => await startCodeReview(context, app));
-
-  app.on("pull_request.closed", async (context) => {
-    await cleanupPrContainer(context);
-  });
 
   app.on("push", async (context) => {
      // has to be on repo called "Boxy-gh" not the monorepo cuz the is difeernte
@@ -839,11 +843,12 @@ export default (app, { addHandler }) => {
     if (!isBusy) {
       const reviews = await loadReviews();
       if (Object.keys(reviews).length > 0) { 
+        isBusy = true;
       }
     }
     const commit = context.payload.head_commit;
     const commitAuthor = commit.author.name;
-    if (false) {
+    if (isBusy) {
       app.log.info("NO UPDAT");
       await context.octokit.rest.repos.createCommitComment({
         owner: context.repo().owner,

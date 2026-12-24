@@ -1,10 +1,68 @@
 import { Type } from "@google/genai";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { labelIssue, issueCloseOrOpen } from "./index.js";
-import { loadNotebook, saveMemoryToFile, saveStickyNoteToFile, createTodoListItem, loadTodoList, saveTodoList, loadReviews, saveReviews } from "./fs.js";
+import { loadNotebook, saveMemoryToFile, saveStickyNoteToFile, createTodoListItem, loadTodoList, saveTodoList, loadReviews, saveReviews, reviewKey } from "./fs.js";
 import { runCommandInBoxyContainer, sendStdinToBoxyContainer, waitCommandInBoxyContainer, killCommandInBoxyContainer, editFileInBoxyContainer } from "./container.js";
 import { executeSafely, redactSecrets } from "./safety_filter.js";
 import { buildRunDetailsBlock, insertRunDetailsSection, stripRunDetailsBlock } from "./comment_format.js";
 import { can, describeDenial } from "./permissions.js";
+import { hasFirecrawl, firecrawlSearch, firecrawlScrape } from "./firecrawl.js";
+
+export function getMentionHandle(text, owner) {
+  const mentionHandles = ["@OmniBlocks/boxy", "@BoxyCPU", `@${owner}/boxy`, "@boxycpu"];
+  return mentionHandles.find(item => text.includes(item)) || process.env.BOXY_MENTION_HANDLE || "@OmniBlocks/boxy";
+}
+
+function isPublicAddress(address) {
+  const family = isIP(address);
+  if (family === 4) {
+    const octets = address.split(".").map(Number);
+    const [a, b] = octets;
+    return !(
+      a === 0 || a === 10 || a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224
+    );
+  }
+  if (family === 6) {
+    const normalized = address.toLowerCase();
+    if (normalized.startsWith("::ffff:")) {
+      return isPublicAddress(normalized.slice(7));
+    }
+    return !(
+      normalized === "::" ||
+      normalized === "::1" ||
+      normalized.startsWith("fc") ||
+      normalized.startsWith("fd") ||
+      /^fe[89ab]/.test(normalized)
+    );
+  }
+  return false;
+}
+
+async function validateWebUrl(value) {
+  const parsed = new URL(value);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Only http:// and https:// URLs are allowed.");
+  }
+
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!hostname || hostname === "localhost" || hostname.endsWith(".localhost")) {
+    throw new Error("Only public web addresses are allowed.");
+  }
+
+  const addresses = isIP(hostname)
+    ? [{ address: hostname }]
+    : await lookup(hostname, { all: true, verbatim: true });
+  if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) {
+    throw new Error("Only public web addresses are allowed.");
+  }
+  return parsed;
+}
 
 
 const readMemoryDeclaration = {
@@ -537,7 +595,7 @@ export async function webSearch(query) {
   }
   return { error: `Web search failed (${failures.join("; ")}).` };
 }
-export async function executeTool(call, context, app, activityLog, authorRole = "MEMBER") {
+export async function executeTool(call, context, app, activityLog, authorRole = "NONE") {
   let toolResult = {};
   const { owner, repo } = context.repo();
   const repoKey = `${owner}/${repo}`;
@@ -638,10 +696,6 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
         throw new Error(`Issue or PR #${issueNum} was not found in any accessible repository.`);
       }
 
-      if (typeof context.repo === "function") {
-        context.repo = () => ({ owner: resolvedRepo.owner, repo: resolvedRepo.repo });
-      }
-
       let threadContent = `Title: ${targetIssue.data.title}\nState: ${targetIssue.data.state}\nAuthor: ${targetIssue.data.user?.login}\nBody:\n${targetIssue.data.body || "No description."}\n\n=== COMMENTS ===\n`;
       for (const c of targetComments.data) {
         threadContent += `[${c.user.login}]: ${stripRunDetails(c.body)}\n---\n`;
@@ -649,6 +703,7 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
       const MAX_CHARS = 25000;
       toolResult = {
         type: "issue_thread",
+        repo: `${resolvedRepo.owner}/${resolvedRepo.repo}`,
         issue_number: issueNum,
         content: threadContent.length > MAX_CHARS
           ? threadContent.substring(0, MAX_CHARS) + "\n\n... [THREAD TRUNCATED FOR SIZE]"
@@ -673,8 +728,9 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
           await createTodoListItem(title, description, {
             sourceRepoOwner: context.repo().owner,
             sourceRepoName: context.repo().repo,
-            sourceIssueNumber: context.payload.issue?.number || context.payload.pull_request?.number || null,
-            sourceInstallationId: context.payload.installation?.id || null
+            sourceIssueNumber: context.payload?.issue?.number || context.payload?.pull_request?.number || null,
+            sourceInstallationId: context.payload?.installation?.id || null,
+            sourceAuthorRole: authorRole
           });
           toolResult = { status: "success", message: `To-do item '${title}' added.` };
         } catch (e) {
@@ -808,10 +864,36 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
     }
     else if (call.name === "web_fetch") {
       app.log.info(`Boxy is fetching: ${call.args.url}`);
-      const fetchResult = await fetch(call.args.query);
-      toolResult = {
-        success: fetchResult.ok,
-        text: fetchResult.text || ''
+      try {
+        let parsed = await validateWebUrl(call.args.url);
+        if (hasFirecrawl()) {
+          const scraped = await firecrawlScrape(parsed.toString());
+          toolResult = {
+            success: true,
+            url: scraped.url,
+            title: scraped.title,
+            text: scraped.markdown.slice(0, 25000),
+          };
+        } else {
+          const signal = AbortSignal.timeout(15000);
+          let fetchResult;
+          for (let redirects = 0; redirects <= 5; redirects++) {
+            fetchResult = await fetch(parsed.toString(), { signal, redirect: "manual" });
+            if (fetchResult.status < 300 || fetchResult.status >= 400) break;
+            const location = fetchResult.headers.get("location");
+            if (!location) break;
+            if (redirects === 5) throw new Error("Too many redirects while fetching this URL.");
+            parsed = await validateWebUrl(new URL(location, parsed).toString());
+          }
+          const text = await fetchResult.text();
+          toolResult = {
+            success: fetchResult.ok,
+            status: fetchResult.status,
+            text: text.slice(0, 25000),
+          };
+        }
+      } catch (err) {
+        toolResult = { success: false, error: err.message };
       }
     }
     else if (call.name === "create_pull_request") {
@@ -896,7 +978,7 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
     }
     else if (call.name === "create_inline_comment") {
       const reviews = await loadReviews();
-      const prKey = call.args.pull_number.toString();
+      const prKey = reviewKey(owner, repo, call.args.pull_number);
       const commentObj = {
         path: call.args.path,
         line: call.args.line,
@@ -922,7 +1004,7 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
     }
     else if (call.name === "finish_pr_review") {
       const reviews = await loadReviews();
-      const prKey = call.args.pull_number.toString();
+      const prKey = reviewKey(owner, repo, call.args.pull_number);
       const draftComments = (reviews[prKey] && reviews[prKey].draft_comments) ? reviews[prKey].draft_comments : [];
 
       await context.octokit.rest.pulls.createReview({

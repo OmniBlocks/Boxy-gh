@@ -244,11 +244,10 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
     { name: "gemini-3.8-flash-backup", type:"google", model: "gemini-3.8-flash", useBackup: true},
     { name: "gemini-3.5-flash-lite", type: "google", model: "gemini-3.5-flash-lite", useBackup: false },
     { name: "gemini-3.5-flash-lite-backup", type: "google", model: "gemini-3.5-flash-lite", useBackup: true },
-    { name: "gemini-3.1-flash-lite", type: "google", model: "gemini-3.5-flash-lite", useBackup: false },
+    { name: "gemini-3.1-flash-lite", type: "google", model: "gemini-3.1-flash-lite", useBackup: false },
     { name: "mistral-large", type: "mistral", model: "mistral-large-latest", useBackup: false },
     { name: "gemma-4-31b-it", type: "google", model: "gemma-4-31b-it", useBackup: false },
     { name: "gemini-3.6-flash", type: "google", model: "gemini-3.6-flash", useBackup: false },
-    { name: "gemini-3.5-flash-lite-backup", type: "google", model: "gemini-3.5-flash-lite", useBackup: true },
     { name: "gemma-4-31b-it-backup", type: "google", model: "gemma-4-31b-it", useBackup: true },
     { name: "gemini-3.6-flash-backup", type: "google", model: "gemini-3.6-flash", useBackup: true }
 
@@ -344,15 +343,17 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
           if (content && content.role === "model" && Array.isArray(content.parts)) {
             const parts = content.parts.map(part => {
               if (part && part.functionCall) {
-                const sig = part.functionCall.thoughtSignature || part.functionCall.thought_signature || part.thoughtSignature || "";
-                return {
-                  ...part,
-                  functionCall: {
-                    ...part.functionCall,
-                    thoughtSignature: sig,
-                    thought_signature: sig
-                  }
-                };
+                const sig = part.functionCall.thoughtSignature || part.functionCall.thought_signature || part.thoughtSignature;
+                if (sig) {
+                  return {
+                    ...part,
+                    functionCall: {
+                      ...part.functionCall,
+                      thoughtSignature: sig,
+                      thought_signature: sig
+                    }
+                  };
+                }
               }
               return part;
             });
@@ -605,7 +606,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const res = await fetch("https://api.cohere.ai/compatibility/v1/chat/completions", {
           method: "POST",
           headers,
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
         });
 
         if (!res.ok) {
@@ -698,7 +700,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const res = await fetch("https://api.mistral.ai/v1/chat/completions", {
           method: "POST",
           headers,
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
         });
 
         if (!res.ok) {
@@ -875,7 +878,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const res = await fetch("https://api.hyperbolic.xyz/v1/chat/completions", {
           method: "POST",
           headers,
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
         });
 
         if (!res.ok) {
@@ -967,7 +971,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const res = await fetch("https://api.siliconflow.cn/v1/chat/completions", {
           method: "POST",
           headers,
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
         });
 
         if (!res.ok) {
@@ -1061,7 +1066,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const res = await fetch("https://api.novita.ai/openai/v1/chat/completions", {
           method: "POST",
           headers,
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
         });
 
         if (!res.ok) {
@@ -1154,7 +1160,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const res = await fetch("https://gen.pollinations.ai/v1/chat/completions", {
           method: "POST",
           headers,
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
         });
 
         if (!res.ok) {
@@ -1250,7 +1257,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const res = await fetch("https://ollama.com/v1/chat/completions", {
           method: "POST",
           headers,
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
         });
 
         if (!res.ok) {
@@ -1349,7 +1357,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const res = await fetch("https://ai.omniblocks.org/v1/chat/completions", {
           method: "POST",
           headers: headers,
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
         });
         if (!res.ok) {
           throw new Error(`Omniblocks Status ${res.status}: ${await res.text()}`);
@@ -1426,7 +1435,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
       errorsForLog.push(` Provider ${provider.name} failed. Error: ${redactSecrets(err.message)}`); // Paranoia be like...
 
       if (err.message?.includes("429") || err.message?.includes("RESOURCE_EXHAUSTED")) {
-        const nextProvider = providers[providers.indexOf(provider) + 1];
+        const nextProvider = providersToUse[providersToUse.indexOf(provider) + 1];
         if (provider.type === nextProvider?.type) {
           // we only want to wait if the next provider is the same type, otherwise it's not like we're spamming the api,
           // meaning we can skip and try the other provider immediately

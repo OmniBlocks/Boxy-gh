@@ -1,6 +1,22 @@
 import fs from "fs/promises";
 import path from "node:path";
 
+export function reviewKey(owner, repo, prNum) {
+  return `${owner}/${repo}#${prNum}`;
+}
+
+const fileLocks = new Map();
+async function writeJsonAtomic(filePath, data) {
+  const prev = fileLocks.get(filePath) || Promise.resolve();
+  const next = prev.catch(() => {}).then(async () => {
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(data, null, 2), "utf-8");
+    await fs.rename(tmp, filePath);
+  });
+  fileLocks.set(filePath, next);
+  return next;
+}
+
 export async function loadReviews() {
   try {
     const data = await fs.readFile(REVIEWS_FILE, "utf-8");
@@ -14,7 +30,7 @@ export async function loadReviews() {
   }
 }
 export async function saveReviews(reviews) {
-  await fs.writeFile(REVIEWS_FILE, JSON.stringify(reviews, null, 2), "utf-8");
+  await writeJsonAtomic(REVIEWS_FILE, reviews);
 }
 export async function loadNotebook() {
   try {
@@ -31,7 +47,7 @@ export async function loadNotebook() {
 export async function saveMemoryToFile(title, content) {
   const notebook = await loadNotebook();
   notebook[title] = content;
-  await fs.writeFile(NOTEBOOK_FILE, JSON.stringify(notebook, null, 2), "utf-8");
+  await writeJsonAtomic(NOTEBOOK_FILE, notebook);
 }
 export async function loadStickyNotes() {
   try {
@@ -62,7 +78,7 @@ export async function saveStickyNoteToFile(title, content) {
     limitedStickyNotes[sortedKeys[i]] = stickyNotes[sortedKeys[i]];
   }
 
-  await fs.writeFile(STICKY_NOTES_FILE, JSON.stringify(limitedStickyNotes, null, 2), "utf-8");
+  await writeJsonAtomic(STICKY_NOTES_FILE, limitedStickyNotes);
 }
 export async function createTodoListItem(title, description, metadata = {}) {
   const todoList = await loadTodoList() || {};
@@ -74,7 +90,9 @@ export async function createTodoListItem(title, description, metadata = {}) {
     sourceRepoOwner: metadata.sourceRepoOwner || null,
     sourceRepoName: metadata.sourceRepoName || null,
     sourceIssueNumber: metadata.sourceIssueNumber || null,
-    sourceInstallationId: metadata.sourceInstallationId || null
+    sourceInstallationId: metadata.sourceInstallationId || null,
+    sourceAuthorRole: metadata.sourceAuthorRole || "NONE",
+    attempts: 0
   };
   await saveTodoList(todoList);
 }
@@ -91,7 +109,7 @@ export async function loadTodoList() {
   }
 }
 export async function saveTodoList(todoList) {
-  await fs.writeFile(TODO_LIST_FILE, JSON.stringify(todoList, null, 2), "utf-8");
+  await writeJsonAtomic(TODO_LIST_FILE, todoList);
 }
 export async function loadContainerMap() {
   try {
@@ -106,7 +124,7 @@ export async function loadContainerMap() {
   }
 }
 export async function saveContainerMap(containerMap) {
-  await fs.writeFile(CONTAINERS_FILE, JSON.stringify(containerMap, null, 2), "utf-8");
+  await writeJsonAtomic(CONTAINERS_FILE, containerMap);
 }
 
 export const NOTEBOOK_FILE = path.resolve("./boxy_notebook.json");

@@ -1,7 +1,7 @@
 import AdmZip from 'adm-zip';
 import { callAIWithFallback } from './ai.js';
-import { loadReviews, saveReviews, loadNotebook, loadTodoList, loadStickyNotes } from './fs.js';
-import { boxyReviewTools, executeTool, boxyWebhookTools, prependActivityLog, stripRunDetails } from './tools.js';
+import { loadReviews, saveReviews, loadNotebook, loadTodoList, loadStickyNotes, reviewKey } from './fs.js';
+import { boxyReviewTools, executeTool, boxyWebhookTools, prependActivityLog, stripRunDetails, getMentionHandle } from './tools.js';
 
 export async function fetchReviewThreads(octokit, { owner, repo, pull_number }) {
   const threads = [];
@@ -131,7 +131,8 @@ export async function triggerCodeReview(context, app) {
 
   try {
     const reviews = await loadReviews();
-    reviews[pr.number.toString()] = { status: "pending_workflow", comment_id: commentId, head_sha: pr.head.sha, repoOwner: context.repo().owner, repoName: context.repo().repo };
+    const key = reviewKey(context.repo().owner, context.repo().repo, pr.number);
+    reviews[key] = { status: "pending_workflow", comment_id: commentId, head_sha: pr.head.sha, repoOwner: context.repo().owner, repoName: context.repo().repo };
     await saveReviews(reviews);
     if (repoName !== "monorepo") {
       app.log.info(`PR #${pr.number} so skipping`);
@@ -164,17 +165,20 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
 
   const reviews = await loadReviews();
   let prNum = manual ? manualPrNum : title[1];
+  const { owner, repo } = context.repo();
+  const key = reviewKey(owner, repo, prNum);
 
-  if (!reviews[prNum]) {
+  if (!reviews[key]) {
     app.log.warn(`PR #${prNum} is not in file`);
     return;
   }
-  const reviewState = reviews[prNum];
+  const reviewState = reviews[key];
   if (reviewState.status !== "pending_workflow") {
     app.log.warn(`PR #${prNum} is not pending workflow, current status: ${reviewState.status}`);
     return;
   }
 
+  try {
   app.log.info(`Workflow finished for PR #${prNum}. Extracting artifacts...`);
   let logsText = "No logs found.", screenshotsMarkdown = "";
   let livePreviewLink = "Not available for this repo.";
@@ -196,7 +200,7 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
         for (const entry of zip.getEntries()) {
           // Parse text files
           if (entry.name.endsWith(".log") || entry.name.endsWith(".txt")) {
-            extractedLogs += `\n=== ${entry.name} ===\n${entry.getData().toString("utf8").substring(0, 3000)}`;
+            extractedLogs += `\n=== ${entry.name} ===\n${entry.getData().toString("utf8").slice(-5000)}`;
           } 
           if (entry.name.endsWith(".png") || entry.name.endsWith(".gif")) {
             const rawUrl = `https://raw.githubusercontent.com/${context.repo().owner}/${context.repo().repo}/vrt-images/pr-${prNum}/run-${runId}/${entry.name}`;
@@ -310,7 +314,7 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
        - Then, a short poem from your perspective (Boxy) about the PR. The poem should be in quote blocks like > under a small #### heading. Wrap it in a details tag.
        - Finally, the screenshots under a heading exactly called "### GUI Screenshots".  If a Live PR Preview link is provided in your context, include it as a clickable link right above the screenshots! This link is what allows other people to test the PR's changes before they are merged into the main build of the site. It must be wrapped in a details tag. If there are no screenshots, this means the tests found no changes in the GUI (or broke the build). If there are no screenshots or preview link (e.g. you are running in a non-monorepo without this workflow), skip this section entirely.
        - (optional) Slop and Spam detection: If you feel that the PR is slop or spam (such as the pr title/description and diff making absolutely no sense) you can make an optional heading at the top called Slop Detected and explain your reasoning wrapped in a quote block with a [!WARNING] markdown feature. If it's not, then just don't add this section at all. An example is changing an automated status check to "passed" because of an old issue asking for a status update on OmniBlocks itself (yes, this really happened).
-    5. Write down a detailed audit of the PR in a notebook entry. In the title, write "PR #${prNum} Repo: ${reviewRepoKey} Branch: ${prBranch}". In the content, write everything about the PR along with everything you found and everything you may need to remember in a future review of this PR, such as inline comments, code snippets regarding the comment, and possible solutions. If you see a notebook entry listed above that already has this title, please READ IT FIRST so that you can be caught up on your old review, and update it by simply using save_memory again with the updated content and the EXACT same title. Remember, NOBODY can see your notebook entries except YOU, and they are meant for YOU to see, unlike inline comments, pr summary, or finish review. They're so incremental reviews don't become awkward with you acting as if it's a PR you've never seen before. When you write down an entry, write down the commit sha INSIDE THE CONTENT (not the title) of the entry. This is so you can compare it to a new commit if you had reviewed a previous commit.
+    5. Write down a detailed audit of the PR in a notebook entry. In the title, write "PR #${prNum} Repo: ${reviewRepoKey} Branch: ${prBranch}". In the content, write everything about the PR along with everything you found and everything you may need to remember in a future review of this PR, such as inline comments, code snippets regarding the comment, and possible solutions. If you see a notebook entry listed above that already has this title, please READ IT FIRST so that you can be caught up on your old review, and update it by simply using save_memory again with the updated content and the EXACT same title. Remember, NOBODY can see your notebook entries except YOU, and they are meant for YOU to see, unlike inline comments, pr summary, or finish review. They're so incremental reviews don't become awkward with you acting as if it's a PR you've never seen before. When you write down an entry, write down the commit sha INSIDE THE CONTENT (not the title) of the entry. This is so you can compare it to a new commit if you had reviewed a previous commit. When writing your notebook entry, write down that this is your # time reviewing this same PR. If an existing entry exists, then update the notebook entry by repeating the whole existing content PLUS your new findings under another heading that is your #th time reviewing the PR. So if there's already a "2nd review" heading, then update the notebook with everything in the entry plus a new section titled "3rd review" with your new findings, and whether things in a previous review were resolved, any new problems or findings.
     ${existingEntry ? `An existing notebook entry for this PR has been found: ${existingEntry}` : ""}
 
     6. Finally, use 'finish_pr_review' with APPROVE, REQUEST_CHANGES, or COMMENT to submit your final decision. When you do this, include a shorter summary of your findings with the main things that need to be changed, since you already gave the detailed summary with 'update_pr_summary'. With this tool, instead of summarizing what the PR does or changes, this is your time to give what actually needs to change among other things. Basically, just don't repeat what you already said in the main summary. Also ping the pr author with a @mention. 
@@ -324,30 +328,63 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
   `;
 
   let conversationTurns = [{ role: "user", parts: [{ text: systemPrompt }] }];
-  let response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain: true });
-  let loopCount = 0;
   const activityLog = [];
-  while (loopCount < 65) {
-    if (!response.functionCalls || response.functionCalls.length === 0) {
-      const currState = await loadReviews();
-      if (currState[prNum]) {
-        conversationTurns.push(response.candidates[0].content);
-        conversationTurns.push({ role: "user", parts: [{ text: "You output text instead of tools. You MUST finish the review using 'finish_pr_review' to exit and save your review." }] });
-        response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain: true });
-        loopCount++; continue;
-      } else break;
-    }
-    const call = response.functionCalls[0];
+    let response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain: true });
+    let loopCount = 0;
+    while (loopCount < 65) {
+      const modelContent = response.candidates?.[0]?.content;
+      const fcParts = (modelContent?.parts || []).filter(part => part?.functionCall);
+      const calls = fcParts.length ? fcParts.map(part => part.functionCall) : response.functionCalls;
+      if (!calls || calls.length === 0) {
+        const currState = await loadReviews();
+        if (currState[key]) {
+          conversationTurns.push(modelContent);
+          conversationTurns.push({ role: "user", parts: [{ text: "You output text instead of tools. You MUST finish the review using 'finish_pr_review' to exit and save your review." }] });
+          loopCount++;
+          if (loopCount === 58) {
+            conversationTurns.push({ role: "user", parts: [{ text: "7 tool calls left: call update_pr_summary and finish_pr_review now" }] });
+          }
+          response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain: true });
+          continue;
+        }
+        break;
+      }
 
-    if (call.name === "update_pr_summary" && call.args?.body) {
-      call.args.body = prependActivityLog(call.args.body, activityLog);
+      loopCount++;
+      const responseParts = [];
+      for (let i = 0; i < calls.length; i++) {
+        const call = calls[i];
+        if (!call.id) call.id = `call_${loopCount}_${i}_${Date.now()}`;
+        if (call.name === "update_pr_summary" && call.args?.body) {
+          call.args.body = prependActivityLog(call.args.body, activityLog);
+        }
+        const toolResult = await executeTool(call, context, app, activityLog, "MEMBER");
+        responseParts.push({ functionResponse: { name: call.name, response: toolResult, id: call.id } });
+      }
+      conversationTurns.push(modelContent);
+      conversationTurns.push({ role: "user", parts: responseParts });
+      if (loopCount === 58) {
+        conversationTurns.push({ role: "user", parts: [{ text: "7 tool calls left: call update_pr_summary and finish_pr_review now" }] });
+      }
+      response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain: true });
     }
-
-    const toolResult = await executeTool(call, context, app, activityLog);
-    conversationTurns.push(response.candidates[0].content);
-    conversationTurns.push({ role: "user", parts: [{ functionResponse: { name: call.name, response: toolResult, id: call.id } }] });
-    response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain: true });
-    loopCount++;
+  } catch (error) {
+    app.log.error(`Review agent failed for PR #${prNum}: ${error.message}`);
+    const currentReviews = await loadReviews();
+    if (currentReviews[key]) {
+      try {
+        await context.octokit.rest.issues.updateComment({
+          owner,
+          repo,
+          comment_id: reviewState.comment_id,
+          body: `<!-- BOXY REVIEW COMMENT -->\nThe review could not be completed because of an error: ${error.message}`
+        });
+      } catch (commentError) {
+        app.log.error(`Failed to update the review status comment for PR #${prNum}: ${commentError.message}`);
+      }
+      delete currentReviews[key];
+      await saveReviews(currentReviews);
+    }
   }
 
 }
@@ -360,12 +397,12 @@ export async function handleReviewCommentReply(context, app) {
 
   if (authorType === "Bot" || author.includes("[bot]")) return;
 
-  const isReplyingToBoxy = comment.in_reply_to_id && context.payload.pull_request;
-  const isPingingBoxy = comment.body.includes("@OmniBlocks/boxy");
-  if (!isReplyingToBoxy && !isPingingBoxy) return;
-
   const prNum = context.payload.pull_request.number;
   const { owner, repo } = context.repo();
+  const mentionHandle = getMentionHandle(textBody, owner);
+  const isPingingBoxy = textBody.includes(mentionHandle);
+  const isPotentialReply = Boolean(comment.in_reply_to_id && context.payload.pull_request);
+  if (!isPotentialReply && !isPingingBoxy) return;
 
   const postReply = async (bodyText) => {
     return await context.octokit.rest.pulls.createReplyForReviewComment({
@@ -378,27 +415,32 @@ export async function handleReviewCommentReply(context, app) {
   };
 
   const cleanedComment = textBody.replace(/[.,#!$%\^&\*;:{}=\-_`~?]/g, "").trim();
-  if (cleanedComment === "@OmniBlocks/boxy") {
+  if (cleanedComment === mentionHandle) {
     return await postReply("Yeah?");
   }
 
   try {
     app.log.info(`Gathering deep PR context for review thread reply in PR #${prNum}...`);
 
-    // Fetch original PR description, diff, and all comment threads
-    const prDescription = await context.octokit.rest.pulls.get({ owner, repo, pull_number: prNum });
-    let diff;
-    try {
-     diff = await context.octokit.rest.pulls.get({ owner, repo, pull_number: prNum, mediaType: { format: "diff" } });
-    } catch (err) {
-      diff = { data: `The diff could not be retrieved due to an error: ${err}` };
-
-    }
-
     const reviewComments = await context.octokit.paginate(
       context.octokit.rest.pulls.listReviewComments,
       { owner, repo, pull_number: prNum, per_page: 100   }
     );
+
+    const parentId = comment.in_reply_to_id || comment.id;
+    const thread = reviewComments.filter(c => c.id === parentId || c.in_reply_to_id === parentId);
+    thread.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+    const isReplyingToBoxy = Boolean(comment.in_reply_to_id && thread.some(c => c.user?.login === "boxycpu[bot]"));
+    if (!isReplyingToBoxy && !isPingingBoxy) return;
+
+    // Fetch original PR description and diff after confirming the reply thread is relevant.
+    const prDescription = await context.octokit.rest.pulls.get({ owner, repo, pull_number: prNum });
+    let diff;
+    try {
+      diff = await context.octokit.rest.pulls.get({ owner, repo, pull_number: prNum, mediaType: { format: "diff" } });
+    } catch (err) {
+      diff = { data: `The diff could not be retrieved due to an error: ${err}` };
+    }
 
     const normalIssueComments = await context.octokit.paginate(
       context.octokit.rest.issues.listComments,
@@ -415,11 +457,6 @@ export async function handleReviewCommentReply(context, app) {
     } catch (error) {
       app.log.warn(`Failed to fetch formal reviews for PR #${prNum}: ${error.message}`);
     }
-
-    // Reconstruct the specific review comment thread Boxy is replying to
-    const parentId = comment.in_reply_to_id || comment.id;
-    const thread = reviewComments.filter(c => c.id === parentId || c.in_reply_to_id === parentId);
-    thread.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
 
     // Compile everything into a unified conversation history
     let conversationHistory = `=== ORIGINAL PR DESCRIPTION ===\nTitle: ${prDescription.data.title}\nPR Number: ${prNum}\nAuthor: ${prDescription.data.user?.login}\nBody:\n${prDescription.data.body || "No description provided."}\n\n`;
@@ -538,18 +575,37 @@ export async function handleReviewCommentReply(context, app) {
     const MAX_LOOPS = 9;
     const activityLog = [];
 
-    while (response.functionCalls && response.functionCalls.length > 0 && loopCount < MAX_LOOPS) {
-      loopCount++;
-      const call = response.functionCalls[0];
-      app.log.info(`Boxy requested tool: ${call.name} with args: ${JSON.stringify(call.args)}`);
+    while (loopCount < MAX_LOOPS) {
+      const modelContent = response.candidates?.[0]?.content;
+      const fcParts = (modelContent?.parts || []).filter(part => part?.functionCall);
+      const calls = fcParts.length ? fcParts.map(part => part.functionCall) : response.functionCalls;
+      if (!calls || calls.length === 0) break;
 
-      const toolResult = await executeTool(call, context, app, activityLog);
+      const previousLoopCount = loopCount;
+      loopCount += calls.length;
+      const responseParts = [];
+      for (let i = 0; i < calls.length; i++) {
+        const call = calls[i];
+        if (!call.id) call.id = `call_${loopCount}_${i}_${Date.now()}`;
+        app.log.info(`Boxy requested tool: ${call.name} with args: ${JSON.stringify(call.args)}`);
+        const toolResult = await executeTool(call, context, app, activityLog, authorRole);
+        responseParts.push({ functionResponse: { name: call.name, response: toolResult, id: call.id } });
+      }
 
-      conversationTurns.push(response.candidates[0].content);
-      conversationTurns.push({
-        role: "user",
-        parts: [{ functionResponse: { name: call.name, response: toolResult, id: call.id } }]
-      });
+      conversationTurns.push(modelContent);
+      conversationTurns.push({ role: "user", parts: responseParts });
+      if (previousLoopCount < 8 && loopCount >= 8) {
+        conversationTurns.push({
+          role: "user",
+          parts: [{ text: "(system) You have made 8 tool calls in a row. Are you sure this isn't something best to be saved for later in the todo list? " }]
+        });
+      }
+      if (previousLoopCount < 9 && loopCount >= 9) {
+        conversationTurns.push({
+          role: "user",
+          parts: [{ text: "(system) You have made over 9 tool calls in a row. You only have 1 left before you hit the limit! " }]
+        });
+      }
 
       app.log.info("Sending tool results back to Gemini...");
       response = await callAIWithFallback({
