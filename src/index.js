@@ -3,7 +3,7 @@ import { EventEmitter } from "events";
 import fs from "fs/promises";
 import { loadNotebook, loadTodoList, loadReviews, loadStickyNotes, REVERT_FILE } from "./fs.js";
 import { callAIWithFallback, makeDecision } from "./ai.js";
-import { executeTool, boxyWebhookTools, boxyBackgroundTools, prependActivityLog, stripRunDetails, getMentionHandle } from "./tools.js";
+import { executeTool, boxyWebhookTools, boxyBackgroundTools, prependActivityLog, stripRunDetails, getMentionHandle, createImageTurnState, handleToolResultForTurn } from "./tools.js";
 import { triggerCodeReview, handleWorkflowCompleted, handleReviewCommentReply } from './review.js';
 import express from "express";
 const workflowEvents = new EventEmitter();
@@ -292,6 +292,7 @@ async function startBackgroundQueue(app) {
           });
 
           const activityLog = [];
+          const imageState = createImageTurnState();
           while (loopCount < 150) {
             // If the model tried to just talk using text instead of calling a tool
             if (!response.functionCalls || response.functionCalls.length === 0) {
@@ -333,9 +334,11 @@ async function startBackgroundQueue(app) {
             const toolResult = await executeTool(call, bgContext, app, activityLog, task.sourceAuthorRole || "NONE");
 
             conversationTurns.push(response.candidates[0].content);
+            const responseParts = [];
+            handleToolResultForTurn(call, toolResult, responseParts, imageState);
             conversationTurns.push({
               role: "user",
-              parts: [{ functionResponse: { name: call.name, response: toolResult, id: call.id } }]
+              parts: responseParts
             });
 
             response = await callAIWithFallback({
@@ -632,6 +635,7 @@ async function boxyCommentorIssue(context, app, startCodeReview) {
 let loopCount = 0;
       const MAX_LOOPS = 10;
       const activityLog = [];
+      const imageState = createImageTurnState();
       let hasReflected = false;
       app.log.info(conversationTurns);
 
@@ -645,6 +649,8 @@ let loopCount = 0;
           const toolResult = await executeTool(call, context, app, activityLog, authorRole);
 
           conversationTurns.push(response.candidates[0].content);
+          const responseParts = [];
+          handleToolResultForTurn(call, toolResult, responseParts, imageState);
 
           if (loopCount == 8) {
             conversationTurns.push({
@@ -661,7 +667,7 @@ let loopCount = 0;
 
           conversationTurns.push({
             role: "user",
-            parts: [{ functionResponse: { name: call.name, response: toolResult, id: call.id } }]
+            parts: responseParts
           });
 
           app.log.info("Sending tool results back to Gemini...");

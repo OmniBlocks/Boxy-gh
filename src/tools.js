@@ -2,7 +2,7 @@ import { Type } from "@google/genai";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { labelIssue, issueCloseOrOpen } from "./index.js";
-import { loadNotebook, saveMemoryToFile, saveStickyNoteToFile, createTodoListItem, loadTodoList, saveTodoList, loadReviews, saveReviews, reviewKey } from "./fs.js";
+import { loadNotebook, saveMemoryToFile, deleteMemoryFromFile, saveStickyNoteToFile, createTodoListItem, loadTodoList, saveTodoList, loadReviews, saveReviews, reviewKey } from "./fs.js";
 import { runCommandInBoxyContainer, sendStdinToBoxyContainer, waitCommandInBoxyContainer, killCommandInBoxyContainer, editFileInBoxyContainer } from "./container.js";
 import { executeSafely, redactSecrets } from "./safety_filter.js";
 import { buildRunDetailsBlock, insertRunDetailsSection, stripRunDetailsBlock } from "./comment_format.js";
@@ -64,6 +64,139 @@ async function validateWebUrl(value) {
   return parsed;
 }
 
+async function fetchPublicWithRedirects(rawUrl, { accept, timeoutMs = 15000 } = {}) {
+  let parsed = await validateWebUrl(rawUrl);
+  const signal = AbortSignal.timeout(timeoutMs);
+  const headers = accept ? { Accept: accept } : undefined;
+  let res;
+
+  for (let redirects = 0; redirects <= 5; redirects++) {
+    res = await fetch(parsed.toString(), { signal, headers, redirect: "manual" });
+    if (res.status < 300 || res.status >= 400) return { res, finalUrl: parsed.toString() };
+    const location = res.headers.get("location");
+    if (!location) return { res, finalUrl: parsed.toString() };
+    if (redirects === 5) throw new Error("Too many redirects while fetching this URL.");
+    parsed = await validateWebUrl(new URL(location, parsed).toString());
+  }
+  return { res, finalUrl: parsed.toString() };
+}
+
+export function createImageTurnState() {
+  return { lastImagePart: null };
+}
+
+export function handleToolResultForTurn(call, toolResult, responseParts, imageState) {
+  if (toolResult && toolResult._imageAttachment) {
+    const { mimeType, data, url } = toolResult._imageAttachment;
+    delete toolResult._imageAttachment;
+
+    if (imageState?.lastImagePart) {
+      delete imageState.lastImagePart.inlineData;
+      imageState.lastImagePart.text = "[Previous inspected image cleared — only 1 inspected image is kept active at a time]";
+    }
+
+    responseParts.push({ functionResponse: { name: call.name, response: toolResult, id: call.id } });
+    responseParts.push({ text: `\n[Inspected image loaded from ${url}]` });
+    const imgPart = { inlineData: { mimeType, data } };
+    responseParts.push(imgPart);
+    if (imageState) {
+      imageState.lastImagePart = imgPart;
+    }
+  } else {
+    responseParts.push({ functionResponse: { name: call.name, response: toolResult, id: call.id } });
+  }
+}
+
+function validateMermaidDiagram(rawDiagram) {
+  let source = String(rawDiagram || "").trim();
+  const fenceMatch = source.match(/^```(?:mermaid)?\s*\n([\s\S]*?)\n```$/i);
+  if (fenceMatch) {
+    source = fenceMatch[1].trim();
+  }
+
+  const errors = [];
+  const warnings = [];
+
+  if (!source) {
+    return { valid: false, errors: ["Mermaid diagram is empty."], warnings };
+  }
+
+  if (/[“”‘’]/.test(source)) {
+    errors.push("Smart/curly quotes detected (‘ ’ “ ”). Replace them with standard ASCII quotes.");
+  }
+
+  const rawLines = source.split("\n");
+  const lines = rawLines.map(l => l.trim());
+
+  // Strip leading %%{init: ...}%% directives or %% comments to find diagram type
+  let headerLine = "";
+  for (const line of lines) {
+    if (!line || line.startsWith("%%")) continue;
+    headerLine = line;
+    break;
+  }
+
+  const VALID_HEADERS = /^(?:flowchart|graph|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|pie|gitGraph|journey|mindmap|timeline|quadrantChart|requirementDiagram|C4Context|C4Container|C4Component|C4Dynamic|C4Deployment|sankey-beta|xychart-beta|block-beta)\b/;
+  if (!VALID_HEADERS.test(headerLine)) {
+    errors.push(`Unrecognized or missing Mermaid diagram header: '${headerLine || "(none)"}'. Expected e.g. 'flowchart TD' or 'sequenceDiagram'.`);
+  }
+
+  const isFlowchart = /^(?:flowchart|graph)\b/.test(headerLine);
+  let subgraphCount = 0;
+  let endCount = 0;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const lineNum = i + 1;
+    const line = rawLines[i].trim();
+    if (!line || line.startsWith("%%")) continue;
+
+    // Count unescaped ASCII double quotes on the line
+    let quotes = 0;
+    for (let j = 0; j < line.length; j++) {
+      if (line[j] === '"' && line[j - 1] !== "\\") quotes++;
+    }
+    if (quotes % 2 !== 0) {
+      errors.push(`Line ${lineNum}: Unclosed double quote.`);
+    }
+
+    if (isFlowchart) {
+      if (/^subgraph\b/.test(line)) subgraphCount++;
+      if (/^end\b/.test(line)) endCount++;
+
+      if (/=>\s*\w/.test(line) && !/==>/.test(line)) {
+        errors.push(`Line ${lineNum}: Invalid arrow '=>'. Use '-->' or '==>' in flowcharts.`);
+      }
+
+      // Detect the #1 GitHub Mermaid crash: unquoted parentheses/brackets/colons inside [...] labels
+      const bracketLabelRegex = /\b[A-Za-z0-9_]+\[([^"\n\]]+)\]/g;
+      let match;
+      while ((match = bracketLabelRegex.exec(line)) !== null) {
+        const inner = match[1];
+        // Skip valid special shapes like [[subroutine]], [/parallelogram/], [(database)]
+        if (/^[\[({\/\\]/.test(inner) && /[\])}\/\\]$/.test(inner)) continue;
+        if (/[()]/.test(inner)) {
+          errors.push(`Line ${lineNum}: Unquoted parentheses inside node label '[${inner}]'. Wrap the label in quotes: '["${inner.replace(/"/g, "'")}"]'.`);
+        } else if (/[:;]/.test(inner)) {
+          warnings.push(`Line ${lineNum}: Unquoted punctuation (: or ;) inside '[${inner}]' may fail in GitHub's Mermaid parser; wrapping in quotes '["..."]' is safer.`);
+        }
+      }
+    }
+  }
+
+  if (isFlowchart && subgraphCount !== endCount) {
+    errors.push(`Mismatched subgraph/end blocks: found ${subgraphCount} 'subgraph' and ${endCount} 'end'.`);
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    message: errors.length === 0
+      ? (warnings.length ? "Diagram looks valid, with minor quoting warnings." : "Diagram syntax looks valid.")
+      : "Diagram has syntax issues that will likely fail to render on GitHub. Fix the errors above before posting."
+  };
+}
+
 
 const readMemoryDeclaration = {
   name: "read_memory",
@@ -86,6 +219,28 @@ const saveMemoryDeclaration = {
       content: { type: Type.STRING, description: "The full details to remember." },
     },
     required: ["title", "content"],
+  },
+};
+const searchMemoriesDeclaration = {
+  name: "search_memories",
+  description: "Search across all saved notebook memory titles and contents for a keyword or topic.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      query: { type: Type.STRING, description: "Keyword or phrase to search for in notebook titles and content." }
+    },
+    required: ["query"],
+  },
+};
+const deleteMemoryDeclaration = {
+  name: "delete_memory",
+  description: "Delete an outdated, duplicate, or obsolete memory entry from the notebook by exact title.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      title: { type: Type.STRING, description: "The exact title of the memory entry to delete." }
+    },
+    required: ["title"],
   },
 };
 
@@ -208,6 +363,18 @@ const readFileDeclaration = {
     required: ["path"],
   },
 };
+const getFileHistoryDeclaration = {
+  name: "get_file_history",
+  description: "Get recent commit history for a specific file path in the repo to understand why code was written or changed recently.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      path: { type: Type.STRING, description: "The file path in the repository (e.g., 'src/index.js')." },
+      limit: { type: Type.INTEGER, description: "Optional. Max number of recent commits to return (1-15, defaults to 8)." }
+    },
+    required: ["path"],
+  },
+};
 const readIssueOrPrDeclaration = {
   name: "read_issue_or_pr",
   description: "Read the title, description, and comments of a specific issue or pull request.",
@@ -217,6 +384,19 @@ const readIssueOrPrDeclaration = {
       issue_number: { type: Type.INTEGER, description: "The number of the issue or PR (e.g., 42)." },
     },
     required: ["issue_number"],
+  },
+};
+const searchIssuesDeclaration = {
+  name: "search_issues",
+  description: "Search issues and pull requests in this repository by keywords to find duplicates, related discussions, or past PRs.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      query: { type: Type.STRING, description: "Search keywords (e.g., 'extension gallery crash' or 'sprite audio')." },
+      type: { type: Type.STRING, enum: ["all", "issue", "pr"], description: "Optional filter for issues, PRs, or both (default: 'all')." },
+      state: { type: Type.STRING, enum: ["all", "open", "closed"], description: "Optional filter by state (default: 'all')." }
+    },
+    required: ["query"],
   },
 };
 const labelIssueDeclaration = {
@@ -304,6 +484,19 @@ const createInlineCommentDeclaration = {
       body: { type: Type.STRING, description: "Your review feedback." }
     },
     required: ["pull_number", "commit_id", "path", "line", "body"]
+  }
+};
+const resolveReviewThreadDeclaration = {
+  name: "resolve_review_thread",
+  description: "Resolve a PR review thread via GitHub GraphQL (and optionally post a short reply first). Pass 'thread_id' from the review thread list, or 'comment_id' if you only have a comment ID.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      thread_id: { type: Type.STRING, description: "The GraphQL thread node ID (e.g., 'PRRT_kwDO...')." },
+      comment_id: { type: Type.INTEGER, description: "Optional fallback: numeric database ID of a comment in the thread if thread_id is unknown." },
+      pull_number: { type: Type.INTEGER, description: "Optional PR number when resolving by comment_id outside a review reply." },
+      reply_body: { type: Type.STRING, description: "Optional reply message to post to the thread right before resolving it." }
+    }
   }
 };
 const finishPrReviewDeclaration = {
@@ -403,15 +596,58 @@ const fetchDeclaration = {
     required: ["url"],
   },
 };
+const inspectImageDeclaration = {
+  name: "inspect_image",
+  description: "Download and visually inspect a single public image URL (e.g. a bug screenshot or VRT diff). Only 1 image can be inspected at a time.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      url: { type: Type.STRING, description: "The public http/https URL of the PNG, JPEG, WebP, or GIF image to inspect." }
+    },
+    required: ["url"],
+  },
+};
+const checkNpmPackageDeclaration = {
+  name: "check_npm_package",
+  description: "Query the live npm registry for a package to check its latest dist-tags, published versions, and deprecation status before flagging dependency versions in a PR.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      name: { type: Type.STRING, description: "The npm package name (e.g., 'adm-zip' or '@google/genai')." },
+      version: { type: Type.STRING, description: "Optional specific version or semver range (e.g., '^1.2.3') to verify." }
+    },
+    required: ["name"],
+  },
+};
+const validateMermaidDeclaration = {
+  name: "validate_mermaid",
+  description: "Check a Mermaid diagram for common GitHub rendering/syntax errors (unquoted parentheses inside labels, unclosed quotes, mismatched subgraphs, invalid headers) before posting it in update_pr_summary.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      diagram: { type: Type.STRING, description: "The Mermaid diagram source code to validate." }
+    },
+    required: ["diagram"],
+  },
+};
+
 export const boxyReviewTools = [
   readMemoryDeclaration,
   saveMemoryDeclaration,
+  searchMemoriesDeclaration,
+  deleteMemoryDeclaration,
   searchCodeDeclaration,
   readFileDeclaration,
+  getFileHistoryDeclaration,
+  searchIssuesDeclaration,
   getPrDiffDeclaration,
   updatePrSummaryDeclaration,
   createInlineCommentDeclaration,
+  resolveReviewThreadDeclaration,
   finishPrReviewDeclaration,
+  checkNpmPackageDeclaration,
+  validateMermaidDeclaration,
+  inspectImageDeclaration,
   executeCommandDeclaration,
   sendStdinDeclaration,
   waitCommandDeclaration,
@@ -419,14 +655,20 @@ export const boxyReviewTools = [
   webSearchDeclaration,
   fetchDeclaration,
   saveStickyNoteDeclaration,
- closeOrOpenIssueDeclaration
+  closeOrOpenIssueDeclaration
 ];
 export const boxyWebhookTools = [
   readMemoryDeclaration,
   saveMemoryDeclaration,
+  searchMemoriesDeclaration,
+  deleteMemoryDeclaration,
   searchCodeDeclaration,
   readFileDeclaration,
+  getFileHistoryDeclaration,
   readIssueOrPrDeclaration,
+  searchIssuesDeclaration,
+  resolveReviewThreadDeclaration,
+  inspectImageDeclaration,
   saveStickyNoteDeclaration,
   closeOrOpenIssueDeclaration,
   labelIssueDeclaration,
@@ -445,9 +687,14 @@ export const boxyWebhookTools = [
 export const boxyBackgroundTools = [
   readMemoryDeclaration,
   saveMemoryDeclaration,
+  searchMemoriesDeclaration,
+  deleteMemoryDeclaration,
   searchCodeDeclaration,
   readFileDeclaration,
+  getFileHistoryDeclaration,
   readIssueOrPrDeclaration,
+  searchIssuesDeclaration,
+  inspectImageDeclaration,
   saveStickyNoteDeclaration,
   closeOrOpenIssueDeclaration,
   labelIssueDeclaration,
@@ -610,6 +857,42 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
       await saveMemoryToFile(call.args.title, call.args.content);
       toolResult = { status: "success", message: `Saved '${call.args.title}'!` };
     }
+    else if (call.name === "search_memories") {
+      const query = String(call.args.query || "").trim().toLowerCase();
+      if (!query) {
+        toolResult = { error: "Search query cannot be empty." };
+      } else {
+        const currentNotebook = await loadNotebook();
+        const matches = [];
+        for (const [title, content] of Object.entries(currentNotebook)) {
+          const text = String(content || "");
+          const titleIdx = title.toLowerCase().indexOf(query);
+          const contentIdx = text.toLowerCase().indexOf(query);
+          if (titleIdx !== -1 || contentIdx !== -1) {
+            const start = contentIdx !== -1 ? Math.max(0, contentIdx - 100) : 0;
+            const snippet = text.slice(start, start + 300);
+            matches.push({
+              title,
+              snippet: (start > 0 ? "..." : "") + snippet + (start + 300 < text.length ? "..." : "")
+            });
+          }
+        }
+        toolResult = {
+          total_memories: Object.keys(currentNotebook).length,
+          matches: matches.slice(0, 15)
+        };
+      }
+    }
+    else if (call.name === "delete_memory") {
+      if (!can(authorRole, "useRepoCredentials")) {
+        toolResult = { error: "Permission denied: only maintainers/collaborators can delete permanent notebook entries." };
+      } else {
+        const deleted = await deleteMemoryFromFile(call.args.title);
+        toolResult = deleted
+          ? { status: "success", message: `Deleted memory '${call.args.title}'.` }
+          : { error: `Memory '${call.args.title}' not found.` };
+      }
+    }
     else if (call.name === "edit_memory_entry") {
       const sourceRepo = call.args.repo || repoKey;
       await updateMemoryEntry(sourceRepo, call.args.title, {
@@ -659,6 +942,24 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
             : decodedContent
         };
       }
+    }
+    else if (call.name === "get_file_history") {
+      const limit = Math.min(15, Math.max(1, Number(call.args.limit) || 8));
+      const { data: commits } = await context.octokit.rest.repos.listCommits({
+        owner,
+        repo,
+        path: call.args.path,
+        per_page: limit
+      });
+      toolResult = {
+        path: call.args.path,
+        commits: commits.map(c => ({
+          sha: c.sha.slice(0, 7),
+          date: c.commit.author?.date || null,
+          author: c.author?.login || c.commit.author?.name || "unknown",
+          message: (c.commit.message || "").slice(0, 300)
+        }))
+      };
     }
     else if (call.name === "read_issue_or_pr") {
       const issueNum = call.args.issue_number;
@@ -710,6 +1011,33 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
           : threadContent
       };
     }
+    else if (call.name === "search_issues") {
+      const terms = [call.args.query, `repo:${owner}/${repo}`];
+      if (call.args.type === "issue") terms.push("is:issue");
+      else if (call.args.type === "pr") terms.push("is:pr");
+      if (call.args.state === "open" || call.args.state === "closed") {
+        terms.push(`is:${call.args.state}`);
+      }
+      const { data } = await context.octokit.rest.search.issuesAndPullRequests({
+        q: terms.join(" "),
+        per_page: 10,
+        sort: "updated",
+        order: "desc"
+      });
+      toolResult = {
+        total_count: data.total_count,
+        results: data.items.map(item => ({
+          number: item.number,
+          type: item.pull_request ? "pr" : "issue",
+          state: item.state,
+          title: item.title,
+          author: item.user?.login || "unknown",
+          updated_at: item.updated_at,
+          url: item.html_url,
+          body_preview: (item.body || "").slice(0, 200)
+        }))
+      };
+    }
     else if (call.name === "label_issue") {
       const label = call.args.label;
       toolResult = await labelIssue(context, label);
@@ -759,7 +1087,7 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
       });
       toolResult = { status: "success", comment_url: data.html_url };
     }
-  else if (call.name === "get_pr_diff") {
+    else if (call.name === "get_pr_diff") {
       const files = await context.octokit.paginate(context.octokit.rest.pulls.listFiles, {
         owner,
         repo,
@@ -865,7 +1193,7 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
     else if (call.name === "web_fetch") {
       app.log.info(`Boxy is fetching: ${call.args.url}`);
       try {
-        let parsed = await validateWebUrl(call.args.url);
+        const parsed = await validateWebUrl(call.args.url);
         if (hasFirecrawl()) {
           const scraped = await firecrawlScrape(parsed.toString());
           toolResult = {
@@ -875,16 +1203,7 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
             text: scraped.markdown.slice(0, 25000),
           };
         } else {
-          const signal = AbortSignal.timeout(15000);
-          let fetchResult;
-          for (let redirects = 0; redirects <= 5; redirects++) {
-            fetchResult = await fetch(parsed.toString(), { signal, redirect: "manual" });
-            if (fetchResult.status < 300 || fetchResult.status >= 400) break;
-            const location = fetchResult.headers.get("location");
-            if (!location) break;
-            if (redirects === 5) throw new Error("Too many redirects while fetching this URL.");
-            parsed = await validateWebUrl(new URL(location, parsed).toString());
-          }
+          const { res: fetchResult } = await fetchPublicWithRedirects(parsed.toString(), { timeoutMs: 15000 });
           const text = await fetchResult.text();
           toolResult = {
             success: fetchResult.ok,
@@ -895,6 +1214,93 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
       } catch (err) {
         toolResult = { success: false, error: err.message };
       }
+    }
+    else if (call.name === "inspect_image") {
+      app.log.info(`Boxy is inspecting image: ${call.args.url}`);
+      try {
+        const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+        const { res: imgRes, finalUrl } = await fetchPublicWithRedirects(call.args.url, {
+          accept: "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.8",
+          timeoutMs: 15000
+        });
+        if (!imgRes.ok) {
+          throw new Error(`HTTP ${imgRes.status} while fetching image.`);
+        }
+        const rawContentType = (imgRes.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+        const allowedMimeTypes = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+        if (!allowedMimeTypes.includes(rawContentType)) {
+          throw new Error(`Unsupported or non-image content-type '${rawContentType || "unknown"}'. Expected png, jpeg, webp, or gif.`);
+        }
+        const contentLength = Number(imgRes.headers.get("content-length") || 0);
+        if (contentLength > MAX_IMAGE_BYTES) {
+          throw new Error(`Image is too large (${contentLength} bytes; max ${MAX_IMAGE_BYTES} bytes).`);
+        }
+        const buf = Buffer.from(await imgRes.arrayBuffer());
+        if (buf.length === 0 || buf.length > MAX_IMAGE_BYTES) {
+          throw new Error(`Image size out of range (${buf.length} bytes; max ${MAX_IMAGE_BYTES} bytes).`);
+        }
+        toolResult = {
+          status: "success",
+          url: finalUrl,
+          mimeType: rawContentType,
+          bytes: buf.length,
+          message: "Image loaded into your visual context. Inspect it now.",
+          _imageAttachment: {
+            url: finalUrl,
+            mimeType: rawContentType,
+            data: buf.toString("base64")
+          }
+        };
+      } catch (err) {
+        toolResult = { status: "failed", error: `Could not inspect image: ${err.message}` };
+      }
+    }
+    else if (call.name === "check_npm_package") {
+      const pkgName = String(call.args.name || "").trim();
+      const PKG_NAME_RE = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/i;
+      if (!PKG_NAME_RE.test(pkgName)) {
+        toolResult = { error: `Invalid npm package name: '${pkgName}'.` };
+      } else {
+        const encoded = pkgName.startsWith("@")
+          ? "@" + pkgName.slice(1).split("/").map(encodeURIComponent).join("%2F")
+          : encodeURIComponent(pkgName);
+        const res = await fetch(`https://registry.npmjs.org/${encoded}`, {
+          headers: { Accept: "application/vnd.npm.install-v1+json" },
+          signal: AbortSignal.timeout(10000)
+        });
+        if (res.status === 404) {
+          toolResult = { exists: false, name: pkgName, message: "Package was not found on npm." };
+        } else if (!res.ok) {
+          throw new Error(`npm registry returned HTTP ${res.status}`);
+        } else {
+          const data = await res.json();
+          const versionsMap = data.versions || {};
+          const allVersions = Object.keys(versionsMap);
+          const distTags = data["dist-tags"] || {};
+          const requestedRaw = call.args.version ? String(call.args.version).trim() : null;
+          const requestedClean = requestedRaw ? requestedRaw.replace(/^[~^>=<\s v]+/, "") : null;
+          const matchedVersion = requestedRaw && versionsMap[requestedRaw]
+            ? requestedRaw
+            : (requestedClean && versionsMap[requestedClean] ? requestedClean : null);
+
+          toolResult = {
+            exists: true,
+            name: data.name || pkgName,
+            dist_tags: distTags,
+            latest: distTags.latest || null,
+            recent_versions: allVersions.slice(-12),
+            ...(requestedRaw ? {
+              requested_version: requestedRaw,
+              exact_version_exists: Boolean(matchedVersion),
+              matched_version: matchedVersion,
+              deprecated: matchedVersion ? (versionsMap[matchedVersion].deprecated || false) : null
+            } : {})
+          };
+        }
+      }
+    }
+    else if (call.name === "validate_mermaid") {
+      toolResult = validateMermaidDiagram(call.args.diagram);
     }
     else if (call.name === "create_pull_request") {
       const { title, head, body, draft } = call.args;
@@ -1002,6 +1408,78 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
         toolResult = { error: `No active review found for PR #${prKey}. The comment was NOT drafted or saved, so do not tell anyone it was. Double check 'pull_number' matches the PR you are actually reviewing.` };
       }
     }
+    else if (call.name === "resolve_review_thread") {
+      if (!can(authorRole, "queueTasks")) {
+        toolResult = { error: describeDenial("queueTasks", authorRole) };
+      } else {
+        let threadId = call.args.thread_id || null;
+
+        if (!threadId) {
+          const targetCommentId = Number(call.args.comment_id || context.payload?.comment?.id);
+          const targetPrNumber = Number(call.args.pull_number || context.payload?.pull_request?.number);
+          if (!targetCommentId || !targetPrNumber) {
+            throw new Error("Provide 'thread_id', or both 'comment_id' and 'pull_number' to resolve a thread.");
+          }
+
+          let after = null;
+          do {
+            const lookupRes = await context.octokit.graphql(
+              `query($owner: String!, $repo: String!, $pull_number: Int!, $after: String) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $pull_number) {
+                    reviewThreads(first: 100, after: $after) {
+                      pageInfo { endCursor hasNextPage }
+                      nodes {
+                        id
+                        comments(first: 100) { nodes { databaseId } }
+                      }
+                    }
+                  }
+                }
+              }`,
+              { owner, repo, pull_number: targetPrNumber, after }
+            );
+            const rt = lookupRes.repository.pullRequest.reviewThreads;
+            const match = rt.nodes.find(n => n.comments.nodes.some(c => c.databaseId === targetCommentId));
+            if (match) {
+              threadId = match.id;
+              break;
+            }
+            after = rt.pageInfo.hasNextPage ? rt.pageInfo.endCursor : null;
+          } while (after);
+
+          if (!threadId) {
+            throw new Error(`Could not find review thread for comment ${targetCommentId} on PR #${targetPrNumber}.`);
+          }
+        }
+
+        if (call.args.reply_body) {
+          await context.octokit.graphql(
+            `mutation($threadId: ID!, $body: String!) {
+              addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
+                comment { id }
+              }
+            }`,
+            { threadId, body: call.args.reply_body }
+          );
+        }
+
+        const resolveRes = await context.octokit.graphql(
+          `mutation($threadId: ID!) {
+            resolveReviewThread(input: { threadId: $threadId }) {
+              thread { id isResolved }
+            }
+          }`,
+          { threadId }
+        );
+
+        toolResult = {
+          status: "success",
+          thread_id: resolveRes.resolveReviewThread.thread.id,
+          is_resolved: resolveRes.resolveReviewThread.thread.isResolved
+        };
+      }
+    }
     else if (call.name === "finish_pr_review") {
       const reviews = await loadReviews();
       const prKey = reviewKey(owner, repo, call.args.pull_number);
@@ -1047,11 +1525,14 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
   }
 
   if (Array.isArray(activityLog)) {
+    const loggableResult = toolResult && toolResult._imageAttachment
+      ? { ...toolResult, _imageAttachment: undefined }
+      : toolResult;
 
     activityLog.push({
       tool: call.name,
       params: sanitizeForLog(call.args),
-      output: sanitizeForLog(toolResult),
+      output: sanitizeForLog(loggableResult),
       ok: !(toolResult && (toolResult.error || toolResult.status === "failed" || toolResult.blocked)),
     });
   }

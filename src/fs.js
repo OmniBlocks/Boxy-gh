@@ -6,122 +6,122 @@ export function reviewKey(owner, repo, prNum) {
 }
 
 const fileLocks = new Map();
-async function writeJsonAtomic(filePath, data) {
+
+function withFileLock(filePath, fn) {
   const prev = fileLocks.get(filePath) || Promise.resolve();
-  const next = prev.catch(() => {}).then(async () => {
-    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(data, null, 2), "utf-8");
-    await fs.rename(tmp, filePath);
-  });
+  const next = prev.catch(() => {}).then(fn);
   fileLocks.set(filePath, next);
   return next;
 }
 
-export async function loadReviews() {
+async function writeJsonAtomicUnlocked(filePath, data) {
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(data, null, 2), "utf-8");
+  await fs.rename(tmp, filePath);
+}
+
+async function writeJsonAtomic(filePath, data) {
+  return withFileLock(filePath, () => writeJsonAtomicUnlocked(filePath, data));
+}
+
+async function readJsonOrInitUnlocked(filePath) {
   try {
-    const data = await fs.readFile(REVIEWS_FILE, "utf-8");
+    const data = await fs.readFile(filePath, "utf-8");
     return JSON.parse(data);
   } catch (err) {
     if (err.code === "ENOENT") {
-      await fs.writeFile(REVIEWS_FILE, JSON.stringify({}, null, 2), "utf-8");
+      await writeJsonAtomicUnlocked(filePath, {});
       return {};
     }
     throw err;
   }
+}
+
+export async function loadReviews() {
+  return readJsonOrInitUnlocked(REVIEWS_FILE);
 }
 export async function saveReviews(reviews) {
   await writeJsonAtomic(REVIEWS_FILE, reviews);
 }
+
 export async function loadNotebook() {
-  try {
-    const data = await fs.readFile(NOTEBOOK_FILE, "utf-8");
-    return JSON.parse(data);
-  } catch (err) {
-    if (err.code === "ENOENT") {
-      await fs.writeFile(NOTEBOOK_FILE, JSON.stringify({}, null, 2), "utf-8");
-      return {};
-    }
-    throw err;
-  }
+  return readJsonOrInitUnlocked(NOTEBOOK_FILE);
 }
 export async function saveMemoryToFile(title, content) {
-  const notebook = await loadNotebook();
-  notebook[title] = content;
-  await writeJsonAtomic(NOTEBOOK_FILE, notebook);
+  return withFileLock(NOTEBOOK_FILE, async () => {
+    const notebook = await readJsonOrInitUnlocked(NOTEBOOK_FILE);
+    notebook[title] = content;
+    await writeJsonAtomicUnlocked(NOTEBOOK_FILE, notebook);
+  });
 }
-export async function loadStickyNotes() {
-  try {
-    const data = await fs.readFile(STICKY_NOTES_FILE, "utf-8");
-    return JSON.parse(data);
-  } catch (err) {
-    if (err.code === "ENOENT") {
-      await fs.writeFile(STICKY_NOTES_FILE, JSON.stringify({}, null, 2), "utf-8");
-      return {};
+export async function deleteMemoryFromFile(title) {
+  return withFileLock(NOTEBOOK_FILE, async () => {
+    const notebook = await readJsonOrInitUnlocked(NOTEBOOK_FILE);
+    if (!Object.hasOwn(notebook, title)) {
+      return false;
     }
-    throw err;
-  }
+    delete notebook[title];
+    await writeJsonAtomicUnlocked(NOTEBOOK_FILE, notebook);
+    return true;
+  });
+}
+
+export async function loadStickyNotes() {
+  return readJsonOrInitUnlocked(STICKY_NOTES_FILE);
 }
 export async function saveStickyNoteToFile(title, content) {
-  const stickyNotes = await loadStickyNotes();
+  return withFileLock(STICKY_NOTES_FILE, async () => {
+    const stickyNotes = await readJsonOrInitUnlocked(STICKY_NOTES_FILE);
 
-  stickyNotes[title] = {
-    content: content,
-    timestamp: new Date().toISOString()
-  };
+    stickyNotes[title] = {
+      content: content,
+      timestamp: new Date().toISOString()
+    };
 
-  const sortedKeys = Object.keys(stickyNotes).sort((a, b) => {
-    return new Date(stickyNotes[b].timestamp) - new Date(stickyNotes[a].timestamp);
+    const sortedKeys = Object.keys(stickyNotes).sort((a, b) => {
+      return new Date(stickyNotes[b].timestamp) - new Date(stickyNotes[a].timestamp);
+    });
+
+    const limitedStickyNotes = {};
+    for (let i = 0; i < Math.min(5, sortedKeys.length); i++) {
+      limitedStickyNotes[sortedKeys[i]] = stickyNotes[sortedKeys[i]];
+    }
+
+    await writeJsonAtomicUnlocked(STICKY_NOTES_FILE, limitedStickyNotes);
   });
-
-  const limitedStickyNotes = {};
-  for (let i = 0; i < Math.min(5, sortedKeys.length); i++) {
-    limitedStickyNotes[sortedKeys[i]] = stickyNotes[sortedKeys[i]];
-  }
-
-  await writeJsonAtomic(STICKY_NOTES_FILE, limitedStickyNotes);
 }
+
 export async function createTodoListItem(title, description, metadata = {}) {
-  const todoList = await loadTodoList() || {};
-  const newId = Date.now().toString();
-  todoList[newId] = {
-    title,
-    description,
-    completed: false,
-    sourceRepoOwner: metadata.sourceRepoOwner || null,
-    sourceRepoName: metadata.sourceRepoName || null,
-    sourceIssueNumber: metadata.sourceIssueNumber || null,
-    sourceInstallationId: metadata.sourceInstallationId || null,
-    sourceAuthorRole: metadata.sourceAuthorRole || "NONE",
-    attempts: 0
-  };
-  await saveTodoList(todoList);
+  return withFileLock(TODO_LIST_FILE, async () => {
+    const todoList = (await readJsonOrInitUnlocked(TODO_LIST_FILE)) || {};
+    let idNum = Date.now();
+    while (Object.hasOwn(todoList, String(idNum))) {
+      idNum++;
+    }
+    const newId = String(idNum);
+    todoList[newId] = {
+      title,
+      description,
+      completed: false,
+      sourceRepoOwner: metadata.sourceRepoOwner || null,
+      sourceRepoName: metadata.sourceRepoName || null,
+      sourceIssueNumber: metadata.sourceIssueNumber || null,
+      sourceInstallationId: metadata.sourceInstallationId || null,
+      sourceAuthorRole: metadata.sourceAuthorRole || "NONE",
+      attempts: 0
+    };
+    await writeJsonAtomicUnlocked(TODO_LIST_FILE, todoList);
+  });
 }
 export async function loadTodoList() {
-  try {
-    const data = await fs.readFile(TODO_LIST_FILE, "utf-8");
-    return JSON.parse(data);
-  } catch (err) {
-    if (err.code === "ENOENT") {
-      await fs.writeFile(TODO_LIST_FILE, JSON.stringify({}, null, 2), "utf-8");
-      return {};
-    }
-    throw err;
-  }
+  return readJsonOrInitUnlocked(TODO_LIST_FILE);
 }
 export async function saveTodoList(todoList) {
   await writeJsonAtomic(TODO_LIST_FILE, todoList);
 }
+
 export async function loadContainerMap() {
-  try {
-    const data = await fs.readFile(CONTAINERS_FILE, "utf-8");
-    return JSON.parse(data);
-  } catch (err) {
-    if (err.code === "ENOENT") {
-      await fs.writeFile(CONTAINERS_FILE, JSON.stringify({}, null, 2), "utf-8");
-      return {};
-    }
-    throw err;
-  }
+  return readJsonOrInitUnlocked(CONTAINERS_FILE);
 }
 export async function saveContainerMap(containerMap) {
   await writeJsonAtomic(CONTAINERS_FILE, containerMap);

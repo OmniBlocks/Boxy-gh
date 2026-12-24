@@ -1,7 +1,7 @@
 import AdmZip from 'adm-zip';
 import { callAIWithFallback } from './ai.js';
 import { loadReviews, saveReviews, loadNotebook, loadTodoList, loadStickyNotes, reviewKey } from './fs.js';
-import { boxyReviewTools, executeTool, boxyWebhookTools, prependActivityLog, stripRunDetails, getMentionHandle } from './tools.js';
+import { boxyReviewTools, executeTool, boxyWebhookTools, prependActivityLog, stripRunDetails, getMentionHandle, createImageTurnState, handleToolResultForTurn } from './tools.js';
 
 const TEXT_ONLY_FILE_RE = /\.(txt|md|markdown|ya?ml)$/i;
 const TINY_DIFF_LINE_THRESHOLD = 100;
@@ -63,6 +63,7 @@ export async function fetchReviewThreads(octokit, { owner, repo, pull_number }) 
                 isOutdated
                 comments(first: 100) {
                   nodes {
+                    id
                     databaseId
                     body
                     path
@@ -112,7 +113,7 @@ export function formatReviewThreads(reviewThreads, reviewComments) {
       return `[${author}]: ${body}`;
     }).join("\n---\n");
 
-    return `Thread status: ${status} | ${location}\n${conversation || "No comments in this thread."}`;
+    return `Thread ID: ${thread.id} | Thread status: ${status} | ${location}\n${conversation || "No comments in this thread."}`;
   });
 
   const commentsWithoutThread = reviewComments
@@ -432,6 +433,7 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
 
     let conversationTurns = [{ role: "user", parts: [{ text: systemPrompt }, ...visionParts] }];
     const activityLog = [];
+    const imageState = createImageTurnState();
     let response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain });
     let loopCount = 0;
 
@@ -456,14 +458,26 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
 
       loopCount++;
       const responseParts = [];
+      let inspectedImageThisTurn = false;
       for (let i = 0; i < calls.length; i++) {
         const call = calls[i];
         if (!call.id) call.id = `call_${loopCount}_${i}_${Date.now()}`;
+        if (call.name === "inspect_image" && inspectedImageThisTurn) {
+          responseParts.push({
+            functionResponse: {
+              name: call.name,
+              response: { error: "Only 1 image can be inspected per turn. Inspect this image first before loading another." },
+              id: call.id
+            }
+          });
+          continue;
+        }
+        if (call.name === "inspect_image") inspectedImageThisTurn = true;
         if (call.name === "update_pr_summary" && call.args?.body) {
           call.args.body = prependActivityLog(call.args.body, activityLog);
         }
         const toolResult = await executeTool(call, context, app, activityLog, "MEMBER");
-        responseParts.push({ functionResponse: { name: call.name, response: toolResult, id: call.id } });
+        handleToolResultForTurn(call, toolResult, responseParts, imageState);
       }
       if (modelContent) conversationTurns.push(modelContent);
       conversationTurns.push({ role: "user", parts: responseParts });
@@ -684,6 +698,7 @@ export async function handleReviewCommentReply(context, app) {
     let loopCount = 0;
     const MAX_LOOPS = 9;
     const activityLog = [];
+    const imageState = createImageTurnState();
 
     while (loopCount < MAX_LOOPS) {
       const modelContent = response.candidates?.[0]?.content;
@@ -694,12 +709,24 @@ export async function handleReviewCommentReply(context, app) {
       const previousLoopCount = loopCount;
       loopCount += calls.length;
       const responseParts = [];
+      let inspectedImageThisTurn = false;
       for (let i = 0; i < calls.length; i++) {
         const call = calls[i];
         if (!call.id) call.id = `call_${loopCount}_${i}_${Date.now()}`;
+        if (call.name === "inspect_image" && inspectedImageThisTurn) {
+          responseParts.push({
+            functionResponse: {
+              name: call.name,
+              response: { error: "Only 1 image can be inspected per turn. Inspect this image first before loading another." },
+              id: call.id
+            }
+          });
+          continue;
+        }
+        if (call.name === "inspect_image") inspectedImageThisTurn = true;
         app.log.info(`Boxy requested tool: ${call.name} with args: ${JSON.stringify(call.args)}`);
         const toolResult = await executeTool(call, context, app, activityLog, authorRole);
-        responseParts.push({ functionResponse: { name: call.name, response: toolResult, id: call.id } });
+        handleToolResultForTurn(call, toolResult, responseParts, imageState);
       }
 
       if (modelContent) conversationTurns.push(modelContent);
