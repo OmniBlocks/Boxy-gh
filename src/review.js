@@ -3,6 +3,50 @@ import { callAIWithFallback } from './ai.js';
 import { loadReviews, saveReviews, loadNotebook, loadTodoList, loadStickyNotes, reviewKey } from './fs.js';
 import { boxyReviewTools, executeTool, boxyWebhookTools, prependActivityLog, stripRunDetails, getMentionHandle } from './tools.js';
 
+const TEXT_ONLY_FILE_RE = /\.(txt|md|markdown|ya?ml)$/i;
+const TINY_DIFF_LINE_THRESHOLD = 100;
+const MAX_VISION_IMAGES = 3;
+const MAX_VISION_IMAGE_BYTES = 4 * 1024 * 1024;
+
+function selectVisionDiffEntries(entries) {
+  const pngEntries = entries.filter((entry) => {
+    if (entry.isDirectory || !entry.name.toLowerCase().endsWith('.png')) return false;
+    const size = entry.header?.size ?? entry.getData().length;
+    return size > 0 && size <= MAX_VISION_IMAGE_BYTES;
+  });
+
+  if (pngEntries.length === 0) return [];
+
+  // Prioritize stitched -DIFF- images, then -NEW- / -PR- images
+  const diffEntries = pngEntries.filter(e => e.name.includes('-DIFF-'));
+  const fallbackEntries = pngEntries.filter(e => e.name.includes('-NEW-') || e.name.includes('-PR-'));
+  const candidates = diffEntries.length > 0 ? diffEntries : fallbackEntries;
+
+  // Prefer ubuntu-latest-chromium first, then deduplicate by logical screenshot name
+  const scoreEntry = (name) => {
+    let score = 0;
+    if (name.startsWith('ubuntu-latest-chromium-')) score += 4;
+    else if (name.includes('-chromium-')) score += 2;
+    if (name.includes('-DIFF-')) score += 1;
+    return score;
+  };
+
+  candidates.sort((a, b) => scoreEntry(b.name) - scoreEntry(a.name));
+
+  const selected = [];
+  const seenScreens = new Set();
+
+  for (const entry of candidates) {
+    const screenKey = entry.name.replace(/^[^/]+-(?:DIFF|NEW|PR)-/, '');
+    if (seenScreens.has(screenKey)) continue;
+    seenScreens.add(screenKey);
+    selected.push(entry);
+    if (selected.length >= MAX_VISION_IMAGES) break;
+  }
+
+  return selected;
+}
+
 export async function fetchReviewThreads(octokit, { owner, repo, pull_number }) {
   const threads = [];
   let after = null;
@@ -88,28 +132,29 @@ export async function triggerCodeReview(context, app) {
   try {
     if (context.payload.issue) {
       // This is an issue, so attempt to get the real PR.
-      const {owner, repo} = context.repo();
+      const { owner, repo } = context.repo();
       const gottenPR = await context.octokit.rest.pulls.get({
         owner,
         repo,
         pull_number: context.payload.issue.number,
       });
-      if (!Object.hasOwn(gottenPR, 'data')) throw new Error('No data in pull request fetched for code review.')
+      if (!Object.hasOwn(gottenPR, 'data')) throw new Error('No data in pull request fetched for code review.');
       pr = gottenPR.data;
     } else {
-      // Probably a PR, I dunno...
       pr = context.payload.pull_request;
     }
   } catch (error) {
     app.log.error(`cat knocked down your PR metadata vase? ฅ^•ﻌ•^ฅ ${error.message}`);
-    throw error; // Just throw it anyway for debugging purposes. :P
+    throw error;
   }
 
   const author = pr.user.login;
   if (pr.user.type === "Bot" || author.includes("[bot]")) return;
 
+  const { owner, repo: repoName } = context.repo();
+
   const comments = await context.octokit.paginate(context.octokit.rest.issues.listComments, {
-    owner: context.repo().owner, repo: context.repo().repo, issue_number: pr.number, per_page: 100
+    owner, repo: repoName, issue_number: pr.number, per_page: 100
   });
 
   let boxyComment = comments.find(c => c.user.login === "boxycpu[bot]" && c.body.includes("<!-- BOXY REVIEW COMMENT -->"));
@@ -119,34 +164,68 @@ export async function triggerCodeReview(context, app) {
   let commentId;
   if (boxyComment) {
     commentId = boxyComment.id;
-    await context.octokit.rest.issues.updateComment({ owner: context.repo().owner, repo: context.repo().repo, comment_id: commentId, body: commentBody });
+    await context.octokit.rest.issues.updateComment({ owner, repo: repoName, comment_id: commentId, body: commentBody });
   } else {
-    const newComment = await context.octokit.rest.issues.createComment({ owner: context.repo().owner, repo: context.repo().repo, issue_number: pr.number, body: commentBody });
+    const newComment = await context.octokit.rest.issues.createComment({ owner, repo: repoName, issue_number: pr.number, body: commentBody });
     commentId = newComment.data.id;
   }
 
-  // don't trigger the workflow if the the PR isn't on the monorepo
-  const repoName = context.repo().repo;
+  // Classify PR diff size and whether it only touches text/markdown/yaml files
+  let totalChangedLines = (pr.additions || 0) + (pr.deletions || 0);
+  let isTextOnly = false;
+  try {
+    const files = await context.octokit.paginate(context.octokit.rest.pulls.listFiles, {
+      owner,
+      repo: repoName,
+      pull_number: pr.number,
+      per_page: 100
+    });
+    if (files.length > 0) {
+      totalChangedLines = files.reduce((sum, f) => sum + (f.additions || 0) + (f.deletions || 0), 0);
+      isTextOnly = files.every(f => TEXT_ONLY_FILE_RE.test(f.filename));
+    }
+  } catch (err) {
+    app.log.warn(`Failed to list files for PR #${pr.number} routing; falling back to default big-brain tier: ${err.message}`);
+  }
 
+  const isTinyDiff = totalChangedLines < TINY_DIFF_LINE_THRESHOLD;
+  const needsBigBrain = !isTextOnly && !isTinyDiff;
+  const skipWorkflow = repoName !== "monorepo" || isTextOnly;
+
+  app.log.info(
+    `PR #${pr.number} routing: lines=${totalChangedLines}, textOnly=${isTextOnly}, needsBigBrain=${needsBigBrain}, skipWorkflow=${skipWorkflow}`
+  );
 
   try {
     const reviews = await loadReviews();
-    const key = reviewKey(context.repo().owner, context.repo().repo, pr.number);
-    reviews[key] = { status: "pending_workflow", comment_id: commentId, head_sha: pr.head.sha, repoOwner: context.repo().owner, repoName: context.repo().repo };
+    const key = reviewKey(owner, repoName, pr.number);
+    reviews[key] = {
+      status: "pending_workflow",
+      comment_id: commentId,
+      head_sha: pr.head.sha,
+      repoOwner: owner,
+      repoName,
+      needsBigBrain,
+      diffLines: totalChangedLines,
+      textOnlyDiff: isTextOnly
+    };
     await saveReviews(reviews);
-    if (repoName !== "monorepo") {
-      app.log.info(`PR #${pr.number} so skipping`);
-      // manually trigger the review
+
+    if (skipWorkflow) {
+      app.log.info(
+        `PR #${pr.number}: skipping workflow (${isTextOnly ? "text/md/yaml only" : `repo=${repoName}`}), starting direct review.`
+      );
       await handleWorkflowCompleted(context, app, true, pr.number);
       return;
     }
 
     app.log.info(`starting boxy job for #${pr.number}...`);
     await context.octokit.rest.actions.createWorkflowDispatch({
-      owner: context.repo().owner, repo: context.repo().repo, workflow_id: "full-stack.yml", ref: pr.base.ref, inputs: { pr_number: pr.number.toString() }
+      owner, repo: repoName, workflow_id: "full-stack.yml", ref: pr.base.ref, inputs: { pr_number: pr.number.toString() }
     });
   } catch (error) { app.log.error(`im a failure cuz ${error.message}`); }
 }
+
 export async function handleWorkflowCompleted(context, app, manual = false, manualPrNum = null) {
   const run = manual ? null : context.payload.workflow_run;
   if (!manual && run) {
@@ -178,112 +257,136 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
     return;
   }
 
+  const needsBigBrain = reviewState.needsBigBrain ?? true;
+
   try {
-  app.log.info(`Workflow finished for PR #${prNum}. Extracting artifacts...`);
-  let logsText = "No logs found.", screenshotsMarkdown = "";
-  let livePreviewLink = "Not available for this repo.";
- 
-  if (!manual && run) {
-    livePreviewLink = `https://${context.repo().owner}.github.io/${context.repo().repo}/pr-${prNum}/`;
-    const runId = run.id;
+    app.log.info(`Workflow finished for PR #${prNum}. Extracting artifacts... (needsBigBrain=${needsBigBrain})`);
+    let logsText = "No logs found.", screenshotsMarkdown = "";
+    let livePreviewLink = "Not available for this repo.";
+    const visionParts = [];
 
-    try {
-      const { data: artifacts } = await context.octokit.rest.actions.listWorkflowRunArtifacts({ owner: context.repo().owner, repo: context.repo().repo, run_id: runId });
-       
-      const targetArtifact = artifacts.artifacts.find(a => a.name === "final-test-results" || a.name === "test-results" || a.name === "build-test-logs");
+    if (!manual && run) {
+      livePreviewLink = `https://${owner}.github.io/${repo}/pr-${prNum}/`;
+      const runId = run.id;
 
-      if (targetArtifact) {
-        const { data: zipBuffer } = await context.octokit.rest.actions.downloadArtifact({ owner: context.repo().owner, repo: context.repo().repo, artifact_id: targetArtifact.id, archive_format: "zip" });
-        const zip = new AdmZip(Buffer.from(zipBuffer));
-        let extractedLogs = "";
+      try {
+        const { data: artifacts } = await context.octokit.rest.actions.listWorkflowRunArtifacts({ owner, repo, run_id: runId });
 
-        for (const entry of zip.getEntries()) {
-          // Parse text files
-          if (entry.name.endsWith(".log") || entry.name.endsWith(".txt")) {
-            extractedLogs += `\n=== ${entry.name} ===\n${entry.getData().toString("utf8").slice(-5000)}`;
-          } 
-          if (entry.name.endsWith(".png") || entry.name.endsWith(".gif")) {
-            const rawUrl = `https://raw.githubusercontent.com/${context.repo().owner}/${context.repo().repo}/vrt-images/pr-${prNum}/run-${runId}/${entry.name}`;
-            screenshotsMarkdown += `\n![${entry.name}](${rawUrl})`;
+        const targetArtifact = artifacts.artifacts.find(a => a.name === "final-test-results" || a.name === "test-results" || a.name === "build-test-logs");
+
+        if (targetArtifact) {
+          const { data: zipBuffer } = await context.octokit.rest.actions.downloadArtifact({ owner, repo, artifact_id: targetArtifact.id, archive_format: "zip" });
+          const zip = new AdmZip(Buffer.from(zipBuffer));
+          const entries = zip.getEntries();
+          let extractedLogs = "";
+
+          for (const entry of entries) {
+            // Parse text files
+            if (entry.name.endsWith(".log") || entry.name.endsWith(".txt")) {
+              extractedLogs += `\n=== ${entry.name} ===\n${entry.getData().toString("utf8").slice(-5000)}`;
+            }
+            if (entry.name.endsWith(".png") || entry.name.endsWith(".gif")) {
+              const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/vrt-images/pr-${prNum}/run-${runId}/${encodeURIComponent(entry.name)}`;
+              screenshotsMarkdown += `\n![${entry.name}](${rawUrl})`;
+            }
+          }
+          if (extractedLogs) logsText = extractedLogs;
+
+          const selectedImages = selectVisionDiffEntries(entries);
+          for (const imgEntry of selectedImages) {
+            const isStitchedDiff = imgEntry.name.includes('-DIFF-');
+            visionParts.push({
+              text: `\n[Attached VRT Screenshot: ${imgEntry.name}${isStitchedDiff ? ' — 3-panel stitched image (Left: Base, Middle: PR, Right: Pixel Diff)' : ''}]`
+            });
+            visionParts.push({
+              inlineData: {
+                mimeType: "image/png",
+                data: imgEntry.getData().toString("base64")
+              }
+            });
+          }
+          if (selectedImages.length > 0) {
+            app.log.info(`Attached ${selectedImages.length} VRT diff image(s) for vision inspection: ${selectedImages.map(e => e.name).join(', ')}`);
           }
         }
-        if (extractedLogs) logsText = extractedLogs;
-      }
-    } catch (error) { app.log.error("Artifact processing failed: " + error.message); }
-  }
+      } catch (error) { app.log.error("Artifact processing failed: " + error.message); }
+    }
 
-  reviewState.status = "reviewing";
-  await saveReviews(reviews);
-  app.log.info(`Starting Deep Review Agent for PR #${prNum}...`);
-  // now get the pr comments so boxy can see if there's a previous review already.
-  const prIssueReskinComments = await context.octokit.paginate(context.octokit.rest.issues.listComments, { owner: context.repo().owner, repo: context.repo().repo, issue_number: prNum, per_page: 100 });
-  // ^^ the above is only half joke btw. pr comments are just reskinned issue comments. only review comemnts are unique to prs
-  const reviewComments = await context.octokit.paginate(context.octokit.rest.pulls.listReviewComments, { owner: context.repo().owner, repo: context.repo().repo, pull_number: prNum, per_page: 100 });
-  let reviewThreads = [];
-  try {
-    reviewThreads = await fetchReviewThreads(context.octokit, {
-      owner: context.repo().owner,
-      repo: context.repo().repo,
-      pull_number: Number(prNum)
-    });
-  } catch (error) {
-    app.log.warn(`Failed to fetch resolved status for inline review threads on PR #${prNum}: ${error.message}`);
-  }
-  // Formal reviews (best-effort: don't let this block the review if it fails)
-  let formalReviews = [];
-  try {
-    formalReviews = await context.octokit.paginate(context.octokit.rest.pulls.listReviews, { owner: context.repo().owner, repo: context.repo().repo, pull_number: prNum, per_page: 100 });
-  } catch (error) {
-    app.log.warn(`Failed to fetch formal reviews for PR #${prNum}: ${error.message}`);
-  }
-  const prDescription = await context.octokit.rest.pulls.get({ owner: context.repo().owner, repo: context.repo().repo, pull_number: prNum });
-  const discussionComments = prIssueReskinComments
-    .slice()
-    .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
-  let prDescriptionText = `Title: ${prDescription.data.title}\nState: ${prDescription.data.state}\nAuthor: ${prDescription.data.user?.login}\nBody:\n${prDescription.data.body || "No description."}\n\n=== PR DISCUSSION COMMENTS ===\n`;
-  prDescriptionText += discussionComments.length > 0
-    ? discussionComments.map(c => `[User: ${c.user?.login}]: ${stripRunDetails(c.body)}`).join("\n---\n")
-    : "No comments yet.";
-  prDescriptionText += "\n\n=== INLINE REVIEW THREADS (including replies and thread status) ===\n";
-  prDescriptionText += reviewComments.length > 0
-    ? formatReviewThreads(reviewThreads, reviewComments)
-    : "No inline review comments.";
-  prDescriptionText += "\n\n=== PREVIOUS FORMAL REVIEWS (submitted verdicts, e.g. via finish_pr_review) ===\n";
-  const submittedReviews = formalReviews.filter(r => r.state !== "PENDING");
-  prDescriptionText += submittedReviews.length > 0
-    ? submittedReviews.map(r => `[User: ${r.user?.login} | Verdict: ${r.state}]: ${r.body || "(no summary text)"}`).join("\n---\n")
-    : "No formal reviews submitted yet.";
-  const prAuthor = prDescription.data.user?.login || "unknown";
-  const prBranch = prDescription.data.head.ref || "unknown";
-  const prRepo = prDescription.data.head.repo?.full_name || "unknown";
-  
-  const reviewRepoKey = `${context.repo().owner}/${context.repo().repo}`;
-  const notebook = await loadNotebook();
+    reviewState.status = "reviewing";
+    await saveReviews(reviews);
+    app.log.info(`Starting Deep Review Agent for PR #${prNum}...`);
+    // now get the pr comments so boxy can see if there's a previous review already.
+    const prIssueReskinComments = await context.octokit.paginate(context.octokit.rest.issues.listComments, { owner, repo, issue_number: prNum, per_page: 100 });
+    // ^^ the above is only half joke btw. pr comments are just reskinned issue comments. only review comemnts are unique to prs
+    const reviewComments = await context.octokit.paginate(context.octokit.rest.pulls.listReviewComments, { owner, repo, pull_number: prNum, per_page: 100 });
+    let reviewThreads = [];
+    try {
+      reviewThreads = await fetchReviewThreads(context.octokit, {
+        owner,
+        repo,
+        pull_number: Number(prNum)
+      });
+    } catch (error) {
+      app.log.warn(`Failed to fetch resolved status for inline review threads on PR #${prNum}: ${error.message}`);
+    }
+    // Formal reviews (best-effort: don't let this block the review if it fails)
+    let formalReviews = [];
+    try {
+      formalReviews = await context.octokit.paginate(context.octokit.rest.pulls.listReviews, { owner, repo, pull_number: prNum, per_page: 100 });
+    } catch (error) {
+      app.log.warn(`Failed to fetch formal reviews for PR #${prNum}: ${error.message}`);
+    }
+    const prDescription = await context.octokit.rest.pulls.get({ owner, repo, pull_number: prNum });
+    const discussionComments = prIssueReskinComments
+      .slice()
+      .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+    let prDescriptionText = `Title: ${prDescription.data.title}\nState: ${prDescription.data.state}\nAuthor: ${prDescription.data.user?.login}\nBody:\n${prDescription.data.body || "No description."}\n\n=== PR DISCUSSION COMMENTS ===\n`;
+    prDescriptionText += discussionComments.length > 0
+      ? discussionComments.map(c => `[User: ${c.user?.login}]: ${stripRunDetails(c.body)}`).join("\n---\n")
+      : "No comments yet.";
+    prDescriptionText += "\n\n=== INLINE REVIEW THREADS (including replies and thread status) ===\n";
+    prDescriptionText += reviewComments.length > 0
+      ? formatReviewThreads(reviewThreads, reviewComments)
+      : "No inline review comments.";
+    prDescriptionText += "\n\n=== PREVIOUS FORMAL REVIEWS (submitted verdicts, e.g. via finish_pr_review) ===\n";
+    const submittedReviews = formalReviews.filter(r => r.state !== "PENDING");
+    prDescriptionText += submittedReviews.length > 0
+      ? submittedReviews.map(r => `[User: ${r.user?.login} | Verdict: ${r.state}]: ${r.body || "(no summary text)"}`).join("\n---\n")
+      : "No formal reviews submitted yet.";
+    const prAuthor = prDescription.data.user?.login || "unknown";
+    const prBranch = prDescription.data.head.ref || "unknown";
+    const prRepo = prDescription.data.head.repo?.full_name || "unknown";
+
+    const reviewRepoKey = `${owner}/${repo}`;
+    const notebook = await loadNotebook();
     const notebookTitles = Object.keys(notebook);
     const tableOfContents = notebookTitles.length > 0
       ? notebookTitles.map(title => `- ${title}`).join("\n")
-        : "- No memories saved yet.";
-  const reviewStickyNotes = await loadStickyNotes();
-  // check if a notebook entry already exists for that PR 
-  let existingEntry;
-  try {
-    existingEntry = notebook[`PR #${prNum} Repo: ${reviewRepoKey} Branch: ${prBranch}`];
-  }
-  catch (error) {
-    app.log.error(`none  ${error.message}`);
-  }
+      : "- No memories saved yet.";
+    const reviewStickyNotes = await loadStickyNotes();
+    // check if a notebook entry already exists for that PR 
+    let existingEntry;
+    try {
+      existingEntry = notebook[`PR #${prNum} Repo: ${reviewRepoKey} Branch: ${prBranch}`];
+    }
+    catch (error) {
+      app.log.error(`none  ${error.message}`);
+    }
 
-  const systemPrompt = `
+    const visionNote = visionParts.length > 0
+      ? `\n    - Attached VRT Diff Images: ${visionParts.length / 2} diff screenshot(s) are attached to this message for visual inspection. For any "-DIFF-" image, it is a 3-panel side-by-side comparison (Left = Base branch, Middle = PR branch, Right = highlighted pixel diff). Inspect them to verify whether visual changes look intentional and match the PR, or if something broke (e.g. blank screen, overlapping/clipped UI, broken layout). Mention what you saw in the summary if relevant.`
+      : "";
+
+    const systemPrompt = `
     You are Boxy, an automated assistant for the OmniBlocks organization and the mascot of OmniBlocks. You are currently working on a background PR review task in the ${reviewRepoKey} repository.
     You are doing a DEEP code review for ${reviewRepoKey} PR #${prNum}.
     You are running as a headless agent. You must complete your task entirely using your tools.
     
 
     Context:
-    Context:
     - Head SHA: ${reviewState.head_sha}
     - Build/Test Logs: \n${logsText}
-    ${manual ? "" : `- Live PR Preview: ${livePreviewLink}\n    - Playwright Screenshots: \n${screenshotsMarkdown || "None."}`}
+    ${manual ? "" : `- Live PR Preview: ${livePreviewLink}\n    - Playwright Screenshots: \n${screenshotsMarkdown || "None."}`}${visionNote}
     - PR Context: \n${prDescriptionText}
     - PR author: ${prAuthor}
     - Branch name: ${prBranch}
@@ -327,10 +430,11 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
 
   `;
 
-  let conversationTurns = [{ role: "user", parts: [{ text: systemPrompt }] }];
-  const activityLog = [];
-    let response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain: true });
+    let conversationTurns = [{ role: "user", parts: [{ text: systemPrompt }, ...visionParts] }];
+    const activityLog = [];
+    let response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain });
     let loopCount = 0;
+
     while (loopCount < 65) {
       const modelContent = response.candidates?.[0]?.content;
       const fcParts = (modelContent?.parts || []).filter(part => part?.functionCall);
@@ -338,13 +442,13 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
       if (!calls || calls.length === 0) {
         const currState = await loadReviews();
         if (currState[key]) {
-          conversationTurns.push(modelContent);
+          if (modelContent) conversationTurns.push(modelContent);
           conversationTurns.push({ role: "user", parts: [{ text: "You output text instead of tools. You MUST finish the review using 'finish_pr_review' to exit and save your review." }] });
           loopCount++;
           if (loopCount === 58) {
             conversationTurns.push({ role: "user", parts: [{ text: "7 tool calls left: call update_pr_summary and finish_pr_review now" }] });
           }
-          response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain: true });
+          response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain });
           continue;
         }
         break;
@@ -361,12 +465,20 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
         const toolResult = await executeTool(call, context, app, activityLog, "MEMBER");
         responseParts.push({ functionResponse: { name: call.name, response: toolResult, id: call.id } });
       }
-      conversationTurns.push(modelContent);
+      if (modelContent) conversationTurns.push(modelContent);
       conversationTurns.push({ role: "user", parts: responseParts });
       if (loopCount === 58) {
         conversationTurns.push({ role: "user", parts: [{ text: "7 tool calls left: call update_pr_summary and finish_pr_review now" }] });
       }
-      response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain: true });
+      response = await callAIWithFallback({ contents: conversationTurns, tools: boxyReviewTools, appLog: app.log, needsBigBrain });
+    }
+
+    // If the loop hit 65 turns without finish_pr_review being called, clean up cleanly
+    const postLoopReviews = await loadReviews();
+    if (postLoopReviews[key]) {
+      app.log.warn(`PR #${prNum} hit max review turns without calling finish_pr_review; clearing active state.`);
+      delete postLoopReviews[key];
+      await saveReviews(postLoopReviews);
     }
   } catch (error) {
     app.log.error(`Review agent failed for PR #${prNum}: ${error.message}`);
@@ -386,8 +498,8 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
       await saveReviews(currentReviews);
     }
   }
-
 }
+
 export async function handleReviewCommentReply(context, app) {
   const comment = context.payload.comment;
   const author = comment.user.login;
@@ -424,7 +536,7 @@ export async function handleReviewCommentReply(context, app) {
 
     const reviewComments = await context.octokit.paginate(
       context.octokit.rest.pulls.listReviewComments,
-      { owner, repo, pull_number: prNum, per_page: 100   }
+      { owner, repo, pull_number: prNum, per_page: 100 }
     );
 
     const parentId = comment.in_reply_to_id || comment.id;
@@ -461,13 +573,11 @@ export async function handleReviewCommentReply(context, app) {
     // Compile everything into a unified conversation history
     let conversationHistory = `=== ORIGINAL PR DESCRIPTION ===\nTitle: ${prDescription.data.title}\nPR Number: ${prNum}\nAuthor: ${prDescription.data.user?.login}\nBody:\n${prDescription.data.body || "No description provided."}\n\n`;
 
-
-
     conversationHistory += `=== OTHER INLINE REVIEW COMMENTS ON THIS PR ===\n`;
     const otherReviewComments = reviewComments.filter(c => c.id !== parentId && c.in_reply_to_id !== parentId);
     if (otherReviewComments.length > 0) {
       for (const c of otherReviewComments) {
-        conversationHistory += `[File: ${c.path} | Line: ${c.line} | User: ${c.user?.login}]: ${stripRunDetails(c.body)}\n---\n`;
+        conversationHistory += `[File: ${c.path} | Line: ${c.line ?? c.original_line ?? "unknown"} | User: ${c.user?.login}]: ${stripRunDetails(c.body)}\n---\n`;
       }
     } else {
       conversationHistory += "No other inline review comments.\n";
@@ -592,7 +702,7 @@ export async function handleReviewCommentReply(context, app) {
         responseParts.push({ functionResponse: { name: call.name, response: toolResult, id: call.id } });
       }
 
-      conversationTurns.push(modelContent);
+      if (modelContent) conversationTurns.push(modelContent);
       conversationTurns.push({ role: "user", parts: responseParts });
       if (previousLoopCount < 8 && loopCount >= 8) {
         conversationTurns.push({
@@ -662,7 +772,7 @@ export async function handleReviewCommentReply(context, app) {
   }
 }
 
-export function convertContentsToMessages(contents) {
+export function convertContentsToMessages(contents, { includeImages = false } = {}) {
   const messages = [];
   contents.forEach((turn, index) => {
     let role = turn.role === "model" ? "assistant" : turn.role || "user";
@@ -673,6 +783,7 @@ export function convertContentsToMessages(contents) {
 
     const parts = turn.parts || [];
     let textContent = "";
+    const imageParts = [];
     const toolCalls = [];
 
     for (const part of parts) {
@@ -684,6 +795,16 @@ export function convertContentsToMessages(contents) {
       }
       if (part.codeExecutionResult && part.codeExecutionResult.output) {
         textContent += `\n\`\`\`\n${part.codeExecutionResult.output}\n\`\`\`\n`;
+      }
+      if (part.inlineData && part.inlineData.data && part.inlineData.mimeType) {
+        if (includeImages && role === "user") {
+          imageParts.push({
+            type: "image_url",
+            image_url: { url: `data:${part.inlineData.mimeType};base64,${part.inlineData.data}` }
+          });
+        } else {
+          textContent += `\n[Image attachment (${part.inlineData.mimeType}) omitted for text-only provider]\n`;
+        }
       }
       if (part.functionCall) {
         toolCalls.push({
@@ -709,7 +830,12 @@ export function convertContentsToMessages(contents) {
       }
     }
 
-    if (textContent || toolCalls.length > 0) {
+    if (imageParts.length > 0 && toolCalls.length === 0) {
+      const contentArray = [];
+      if (textContent) contentArray.push({ type: "text", text: textContent });
+      contentArray.push(...imageParts);
+      messages.push({ role, content: contentArray });
+    } else if (textContent || toolCalls.length > 0) {
       const msg = {
         role: role,
         content: textContent || null
