@@ -864,6 +864,14 @@ export function formatActivityLog(activityLog) {
     }
   }
 
+  let lastModelIndex = -1;
+  for (let i = activityLog.length - 1; i >= 0; i--) {
+    if (activityLog[i].type === "model") {
+      lastModelIndex = i;
+      break;
+    }
+  }
+
   let modelTurnIndex = 0;
   const rendered = activityLog.map((entry, i) => {
     if (entry.type === "model") {
@@ -873,7 +881,14 @@ export function formatActivityLog(activityLog) {
         entry.model || null
       ].filter(Boolean).join(" • ");
       const sections = [];
-      if (entry.usage) sections.push(entry.usage);
+      if (i === lastModelIndex) {
+        const aggregateTokenUsage = Object.values(aggregateUsage).some(value => value !== null)
+          ? formatTokenUsage(aggregateUsage, true)
+          : entry.usage;
+        if (aggregateTokenUsage) sections.push(aggregateTokenUsage);
+      } else if (entry.usage) {
+        sections.push(entry.usage);
+      }
       if (entry.text) {
         const quoted = escapeTimelineHtml(entry.text)
           .split("\n")
@@ -903,13 +918,6 @@ export function formatActivityLog(activityLog) {
       total += addedChars;
     }
     body = `${omissionNotice}${separator}${kept.join(separator)}`;
-  }
-
-  const aggregateTokenUsage = Object.values(aggregateUsage).some(value => value !== null)
-    ? formatTokenUsage(aggregateUsage, true)
-    : "";
-  if (aggregateTokenUsage) {
-    body = `${body}${separator}${aggregateTokenUsage}`;
   }
 
   const partsSummary = [];
