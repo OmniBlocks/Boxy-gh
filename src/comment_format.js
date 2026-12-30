@@ -102,21 +102,25 @@ export function normalizeTokenUsage(usage) {
 /**
  * Renders the nested "tokens used" dropdown.
  */
-export function formatTokenUsage(usage) {
+export function formatTokenUsage(usage, total = false) {
   const totals = normalizeTokenUsage(usage);
   if (!totals) return "";
 
+  let totalString = "";
+  if (total) totalString = "Total";
+
+
   const rows = [];
-  if (totals.input !== null) rows.push(`| Input | ${formatTokenCount(totals.input)} |`);
-  if (totals.cached !== null) rows.push(`| Cached input | ${formatTokenCount(totals.cached)} |`);
-  if (totals.reasoning !== null) rows.push(`| Reasoning | ${formatTokenCount(totals.reasoning)} |`);
-  if (totals.output !== null) rows.push(`| Output | ${formatTokenCount(totals.output)} |`);
-  if (totals.total !== null) rows.push(`| **Total** | **${formatTokenCount(totals.total)}** |`);
+  if (totals.input !== null) rows.push(`| ${totalString} Input | ${formatTokenCount(totals.input)} |`);
+  if (totals.cached !== null) rows.push(`| ${totalString} Cached input | ${formatTokenCount(totals.cached)} |`);
+  if (totals.reasoning !== null) rows.push(`| ${totalString} Reasoning | ${formatTokenCount(totals.reasoning)} |`);
+  if (totals.output !== null) rows.push(`| ${totalString} Output | ${formatTokenCount(totals.output)} |`);
+  if (totals.total !== null) rows.push(`| **${total ? "Full " : ""}Total** | **${formatTokenCount(totals.total)}** |`);
 
   const heading = totals.total !== null ? ` (${formatTokenCount(totals.total)})` : "";
   const table = `| Kind | Tokens |\n| --- | ---: |\n${rows.join("\n")}`;
 
-  return `<details>\n<summary>🎟️ Tokens used${heading}</summary>\n\n${table}\n\n</details>`;
+  return `<details>\n<summary>${total ? "📊" : "🧰"} ${totalString} Tokens used${heading}</summary>\n\n${table}\n\n</details>`;
 }
 
 /**

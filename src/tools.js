@@ -5,7 +5,7 @@ import { labelIssue, issueCloseOrOpen } from "./index.js";
 import { loadNotebook, saveMemoryToFile, deleteMemoryFromFile, saveStickyNoteToFile, createTodoListItem, loadTodoList, saveTodoList, loadReviews, saveReviews, reviewKey, loadSchedule, createScheduleEntry, deleteScheduleEntry} from "./fs.js";
 import { runCommandInBoxyContainer, sendStdinToBoxyContainer, waitCommandInBoxyContainer, killCommandInBoxyContainer, editFileInBoxyContainer } from "./container.js";
 import { executeSafely, redactSecrets } from "./safety_filter.js";
-import { buildRunDetailsBlock, formatTokenUsage, insertRunDetailsSection, stripRunDetailsBlock } from "./comment_format.js";
+import { buildRunDetailsBlock, formatTokenUsage, insertRunDetailsSection, normalizeTokenUsage, stripRunDetailsBlock } from "./comment_format.js";
 import { can, describeDenial } from "./permissions.js";
 import { hasFirecrawl, firecrawlSearch, firecrawlScrape } from "./firecrawl.js";
 
@@ -830,6 +830,7 @@ export function recordModelTurn(activityLog, response) {
     type: "model",
     text: safeThought,
     usage,
+    usageRaw: normalizeTokenUsage(response.usage),
     elapsedSeconds: response.elapsedSeconds || null,
     model: response.model || null,
   });
@@ -847,8 +848,26 @@ export function formatActivityLog(activityLog) {
 
   if (toolCount === 0 && modelTurnCount <= 1) return "";
 
+  const aggregateUsage = {
+    input: null,
+    cached: null,
+    reasoning: null,
+    output: null,
+    total: null,
+  };
+  for (const entry of activityLog) {
+    if (entry.type !== "model" || !entry.usageRaw) continue;
+    for (const key of Object.keys(aggregateUsage)) {
+      if (entry.usageRaw[key] !== null) {
+        aggregateUsage[key] = (aggregateUsage[key] || 0) + entry.usageRaw[key];
+      }
+    }
+  }
+
+  let modelTurnIndex = 0;
   const rendered = activityLog.map((entry, i) => {
     if (entry.type === "model") {
+      modelTurnIndex++;
       const meta = [
         entry.elapsedSeconds ? `${entry.elapsedSeconds}s` : null,
         entry.model || null
@@ -862,10 +881,8 @@ export function formatActivityLog(activityLog) {
           .join("\n");
         sections.push(`💭 Thought\n\n${quoted}`);
       }
-      let counter;
-      if (i == 0) counter = 1;
-      else counter = i;
-      return `**${counter}${meta ? ` (${meta})` : ""}**\n\n${sections.join("\n\n")}`;
+      
+      return `**${modelTurnIndex}. ${meta ? ` (${meta})` : ""}**\n\n${sections.join("\n\n")}`;
     }
 
     return `Ran tool: \`${entry.tool}\`\n\nParams:\n\`\`\`json\n${entry.params}\n\`\`\`\n\nOutput:\n\`\`\`json\n${entry.output}\n\`\`\``;
@@ -886,6 +903,13 @@ export function formatActivityLog(activityLog) {
       total += addedChars;
     }
     body = `${omissionNotice}${separator}${kept.join(separator)}`;
+  }
+
+  const aggregateTokenUsage = Object.values(aggregateUsage).some(value => value !== null)
+    ? formatTokenUsage(aggregateUsage, true)
+    : "";
+  if (aggregateTokenUsage) {
+    body = `${body}${separator}${aggregateTokenUsage}`;
   }
 
   const partsSummary = [];
