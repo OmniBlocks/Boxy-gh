@@ -862,10 +862,10 @@ export function formatActivityLog(activityLog) {
           .join("\n");
         sections.push(`💭 Thought\n\n${quoted}`);
       }
-      return `**${i + 1}. 🤖 Model turn${meta ? ` (${meta})` : ""}**\n\n${sections.join("\n\n")}`;
+      return `**${i + 1}${meta ? ` (${meta})` : ""}**\n\n${sections.join("\n\n")}`;
     }
 
-    return `**${i + 1}. \`${entry.tool}\`**\n\nParams:\n\`\`\`json\n${entry.params}\n\`\`\`\n\nOutput:\n\`\`\`json\n${entry.output}\n\`\`\``;
+    return `Ran tool: \`${entry.tool}\`\n\nParams:\n\`\`\`json\n${entry.params}\n\`\`\`\n\nOutput:\n\`\`\`json\n${entry.output}\n\`\`\``;
   });
 
   const separator = "\n\n---\n\n";

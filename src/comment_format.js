@@ -124,5 +124,5 @@ export function formatTokenUsage(usage) {
  */
 export function formatModelIdentification(model) {
   if (!model) return "";
-  return `<details>\n<summary>🤖 Current model identification</summary>\n\n*Current model identification: ${model}*\n\n</details>`;
+  return `<details>\n<summary>🤖 Model identification</summary>\n\n*Model identification for the last turn: ${model}*\n\n</details>`;
 }
