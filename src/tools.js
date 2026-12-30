@@ -862,7 +862,10 @@ export function formatActivityLog(activityLog) {
           .join("\n");
         sections.push(`💭 Thought\n\n${quoted}`);
       }
-      return `**${i + 1}${meta ? ` (${meta})` : ""}**\n\n${sections.join("\n\n")}`;
+      let counter;
+      if (i == 0) counter = 1;
+      else counter = i;
+      return `**${counter}${meta ? ` (${meta})` : ""}**\n\n${sections.join("\n\n")}`;
     }
 
     return `Ran tool: \`${entry.tool}\`\n\nParams:\n\`\`\`json\n${entry.params}\n\`\`\`\n\nOutput:\n\`\`\`json\n${entry.output}\n\`\`\``;
