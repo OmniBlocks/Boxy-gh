@@ -783,7 +783,7 @@ export function formatActivityLog(activityLog) {
   });
 
   const separator = "\n\n---\n\n";
-  const MAX_LOG_CHARS = 38000;
+  const MAX_LOG_CHARS = 40000;
   let body = rendered.join(separator);
   if (body.length > MAX_LOG_CHARS) {
     const omissionNotice = "*[Earlier timeline entries omitted to stay within GitHub's comment size limit]*";
@@ -995,7 +995,7 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
     }
     else if (call.name === "delete_memory") {
       if (!can(authorRole, "useRepoCredentials")) {
-        toolResult = { error: "Permission denied: only maintainers/collaborators can delete permanent notebook entries." };
+        toolResult = { error: "Permission denied: only maintainers/collaborators can delete or ask you to delete permanent notebook entries." };
       } else {
         const deleted = await deleteMemoryFromFile(call.args.title);
         toolResult = deleted
