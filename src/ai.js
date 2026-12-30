@@ -269,6 +269,17 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
     { name: "gemini-3.6-flash-backup", type: "google", model: "gemini-3.6-flash", useBackup: true }
 
   ];
+
+  const pedanticProviders = [
+  { name: "mistral-codestral", type: "mistral", model: "codestral", useBackup: false }
+    // add more here later or something (when we arent broke)
+    ]
+  
+  const allProviders = needsBigBrain 
+  ? bigBrainProviders 
+  : needsPedantic 
+    ? pedanticProviders 
+    : providers;
   
   const allProviders = needsBigBrain ? bigBrainProviders : providers;
   let providersToUse = filterProviders(allProviders);
