@@ -836,6 +836,52 @@ export function recordModelTurn(activityLog, response) {
   });
 }
 
+function parseFormattedTokenUsage(usage) {
+  if (typeof usage !== "string") return null;
+
+  const parsed = {
+    input: null,
+    cached: null,
+    reasoning: null,
+    output: null,
+    total: null,
+  };
+  const rows = usage.matchAll(/^\|\s*\**\s*(.*?)\s*\**\s*\|\s*\**([\d,]+)\**\s*\|$/gm);
+  for (const [, rawLabel, rawCount] of rows) {
+    const label = rawLabel.toLowerCase().replace(/^total\s+/, "").replace(/^full\s+/, "");
+    const key = label === "cached input" ? "cached" : label;
+    if (Object.prototype.hasOwnProperty.call(parsed, key)) {
+      parsed[key] = Number(rawCount.replace(/,/g, ""));
+    }
+  }
+
+  return Object.values(parsed).some(value => value !== null) ? parsed : null;
+}
+
+function sumTokenUsage(usages) {
+  const totals = { input: null, cached: null, reasoning: null, output: null, total: null };
+  for (const usage of usages) {
+    if (!usage) continue;
+    for (const key of Object.keys(totals)) {
+      if (typeof usage[key] === "number" && Number.isFinite(usage[key])) {
+        totals[key] = (totals[key] || 0) + usage[key];
+      }
+    }
+  }
+  return Object.values(totals).some(value => value !== null) ? totals : null;
+}
+
+function formatTotalTokenUsage(usage) {
+  if (!usage) return "";
+  return formatTokenUsage({
+    input_tokens: usage.input,
+    cached_tokens: usage.cached,
+    reasoning_tokens: usage.reasoning,
+    output_tokens: usage.output,
+    total_tokens: usage.total,
+  }, true);
+}
+
 /**
  * Renders a collapsible timeline of Boxy's thoughts and tool activity.
  */
@@ -848,32 +894,8 @@ export function formatActivityLog(activityLog) {
 
   if (toolCount === 0 && modelTurnCount <= 1) return "";
 
-  const aggregateUsage = {
-    input: null,
-    cached: null,
-    reasoning: null,
-    output: null,
-    total: null,
-  };
-  for (const entry of activityLog) {
-    if (entry.type !== "model" || !entry.usageRaw) continue;
-    for (const key of Object.keys(aggregateUsage)) {
-      if (entry.usageRaw[key] !== null) {
-        aggregateUsage[key] = (aggregateUsage[key] || 0) + entry.usageRaw[key];
-      }
-    }
-  }
-
-  let lastModelIndex = -1;
-  for (let i = activityLog.length - 1; i >= 0; i--) {
-    if (activityLog[i].type === "model") {
-      lastModelIndex = i;
-      break;
-    }
-  }
-
   let modelTurnIndex = 0;
-  const rendered = activityLog.map((entry, i) => {
+  const rendered = activityLog.map(entry => {
     if (entry.type === "model") {
       modelTurnIndex++;
       const meta = [
@@ -881,14 +903,7 @@ export function formatActivityLog(activityLog) {
         entry.model || null
       ].filter(Boolean).join(" • ");
       const sections = [];
-      if (i === lastModelIndex) {
-        const aggregateTokenUsage = Object.values(aggregateUsage).some(value => value !== null)
-          ? formatTokenUsage(aggregateUsage, true)
-          : entry.usage;
-        if (aggregateTokenUsage) sections.push(aggregateTokenUsage);
-      } else if (entry.usage) {
-        sections.push(entry.usage);
-      }
+      if (entry.usage) sections.push(entry.usage);
       if (entry.text) {
         const quoted = escapeTimelineHtml(entry.text)
           .split("\n")
@@ -977,6 +992,40 @@ export function buildWorkingComment({
  * the comment.
  */
 export function prependActivityLog(body, activityLog) {
+  const tokenUsageMatch = typeof body === "string"
+    ? body.match(/<details>\s*<summary>[^<]*Tokens used[^<]*<\/summary>[\s\S]*?<\/details>/i)
+    : null;
+  if (Array.isArray(activityLog)) {
+    let usageEntries = activityLog
+      .filter(entry => entry.type === "model")
+      .map(entry => entry.usageRaw || parseFormattedTokenUsage(entry.usage));
+
+    if (tokenUsageMatch) {
+      const finalUsage = parseFormattedTokenUsage(tokenUsageMatch[0]);
+      if (finalUsage) {
+        let lastModelIndex = -1;
+        for (let i = activityLog.length - 1; i >= 0; i--) {
+          if (activityLog[i].type === "model") {
+            lastModelIndex = i;
+            break;
+          }
+        }
+        usageEntries = activityLog
+          .filter((entry, index) => entry.type === "model" && index !== lastModelIndex)
+          .map(entry => entry.usageRaw || parseFormattedTokenUsage(entry.usage));
+        usageEntries.push(finalUsage);
+      }
+    }
+
+    const totalTokenUsage = formatTotalTokenUsage(sumTokenUsage(usageEntries));
+    if (tokenUsageMatch && totalTokenUsage) {
+      body = body.replace(tokenUsageMatch[0], totalTokenUsage);
+    } else if (!tokenUsageMatch && totalTokenUsage) {
+      const nestedTotal = insertRunDetailsSection(body, totalTokenUsage);
+      body = nestedTotal || `${buildRunDetailsBlock([totalTokenUsage])}\n\n${body}`;
+    }
+  }
+
   const log = formatActivityLog(activityLog);
   if (!log) return body;
 
