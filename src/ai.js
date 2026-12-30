@@ -3,7 +3,7 @@ import { GoogleGenAI, HarmCategory, HarmBlockThreshold } from "@google/genai";
 import { OpenRouter } from "@openrouter/sdk";
 import Groq from "groq-sdk"; 
 import { convertContentsToMessages } from './review.js';
-import { buildRunDetailsBlock, formatTokenUsage, formatModelIdentification } from './comment_format.js';
+import { buildRunDetailsBlock, formatTokenUsage } from './comment_format.js';
 import { redactSecrets } from "./safety_filter.js";
 
 
@@ -179,8 +179,7 @@ export function appendModelIdentification(text, model, usage) {
 
   const runDetails = buildRunDetailsBlock([
     reasoning,
-    formatTokenUsage(usage),
-    formatModelIdentification(model)
+    formatTokenUsage(usage)
   ]);
 
   if (!runDetails) {

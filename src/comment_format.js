@@ -120,13 +120,5 @@ export function formatTokenUsage(usage, total = false) {
   const heading = totals.total !== null ? ` (${formatTokenCount(totals.total)})` : "";
   const table = `| Kind | Tokens |\n| --- | ---: |\n${rows.join("\n")}`;
 
-  return `<details>\n<summary>${total ? "📊" : "🧰"} ${totalString} Tokens used${heading}</summary>\n\n${table}\n\n</details>`;
-}
-
-/**
- * Renders the nested "current model identification" dropdown.
- */
-export function formatModelIdentification(model) {
-  if (!model) return "";
-  return `<details>\n<summary>🤖 Model identification</summary>\n\n*Model identification for the last turn: ${model}*\n\n</details>`;
+  return `<details>\n<summary>${total ? "----\n📊" : "🧰"} ${totalString} Tokens used${heading}</summary>\n\n${table}\n\n</details>`;
 }
