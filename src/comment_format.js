@@ -120,5 +120,5 @@ export function formatTokenUsage(usage, total = false) {
   const heading = totals.total !== null ? ` (${formatTokenCount(totals.total)})` : "";
   const table = `| Kind | Tokens |\n| --- | ---: |\n${rows.join("\n")}`;
 
-  return `${total ? "----\n" : ""}<details>\n<summary>${total ? "📊" : "🧰"} ${totalString} Tokens used${heading}</summary>\n\n${table}\n\n</details>`;
+  return `<details>\n<summary>${total ? "📊" : "🧰"} ${totalString} Tokens used${heading}</summary>\n\n${table}\n\n</details>`;
 }
