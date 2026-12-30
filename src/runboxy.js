@@ -25,7 +25,7 @@ function startBoxy() {
       if (fs.existsSync(JUST_UPDATED_FILE)) {
         try {
           const { updatedAt } = JSON.parse(fs.readFileSync(JUST_UPDATED_FILE, 'utf-8'));
-          shouldRevert = Date.now() - updatedAt < 60_000;
+          shouldRevert = Date.now() - updatedAt < 120_000;
         } catch (err) {
           console.error("Failed to read update marker:", err.message);
         } finally {
