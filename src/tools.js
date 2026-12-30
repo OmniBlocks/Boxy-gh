@@ -755,7 +755,10 @@ export const boxyWebhookTools = [
   waitCommandDeclaration,
   killCommandDeclaration,
   webSearchDeclaration,
-  fetchDeclaration
+  fetchDeclaration,
+  scheduleTaskDeclaration,
+  listScheduledTasksDeclaration,
+  cancelScheduledTaskDeclaration
 ];
 export const boxyBackgroundTools = [
   readMemoryDeclaration,
