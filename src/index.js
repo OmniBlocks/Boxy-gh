@@ -1,13 +1,14 @@
 import 'dotenv/config';
 import { EventEmitter } from "events";
 import fs from "fs/promises";
-import { loadNotebook, loadTodoList, loadReviews, loadStickyNotes, REVERT_FILE } from "./fs.js";
+import { loadNotebook, loadTodoList, loadReviews, loadStickyNotes, loadSchedule, saveSchedule, createTodoListItem, REVERT_FILE } from "./fs.js";
 import { callAIWithFallback, makeDecision } from "./ai.js";
-import { executeTool, boxyWebhookTools, boxyBackgroundTools, prependActivityLog, stripRunDetails, getMentionHandle, createImageTurnState, handleToolResultForTurn, recordThought, buildWorkingComment } from "./tools.js";
+import { executeTool, boxyWebhookTools, boxyBackgroundTools, prependActivityLog, stripRunDetails, getMentionHandle, createImageTurnState, handleToolResultForTurn, recordModelTurn, buildWorkingComment } from "./tools.js";
 import { triggerCodeReview, handleWorkflowCompleted, handleReviewCommentReply } from './review.js';
 import express from "express";
 const workflowEvents = new EventEmitter();
 import { execSync } from "child_process";
+
 
 
 async function complainIfSkillIssue(app) {
@@ -62,6 +63,80 @@ async function complainIfSkillIssue(app) {
       context: "boxy/system-update",
       description: "Updated",
     });
+  }
+}
+
+async function processDueSchedules(app) {
+  const schedule = await loadSchedule();
+  const entries = Object.entries(schedule);
+  if (entries.length === 0) return;
+
+  const now = Date.now();
+  let changed = false;
+
+  for (const [id, item] of entries) {
+    const dueMs = new Date(item.nextRunAt).getTime();
+    if (Number.isNaN(dueMs) || dueMs > now) continue;
+
+    app.log.info(`Schedule firing [${id}]: ${item.title} (${item.mode})`);
+    try {
+      if (item.mode === "reminder") {
+        let octokit;
+        if (item.sourceInstallationId) {
+          octokit = await app.auth(item.sourceInstallationId);
+        } else {
+          const appOctokit = await app.auth();
+          const { data: installations } = await appOctokit.rest.apps.listInstallations();
+          if (!installations[0]) throw new Error("No GitHub installation available.");
+          octokit = await app.auth(installations[0].id);
+        }
+
+        await octokit.rest.issues.createComment({
+          owner: item.sourceRepoOwner || "OmniBlocks",
+          repo: item.sourceRepoName || "monorepo",
+          issue_number: item.sourceIssueNumber,
+          body: `# ⏰ Reminder\n${item.title}\n\n${item.message}`
+        });
+      } else {
+        await createTodoListItem(item.title, item.message, {
+          sourceRepoOwner: item.sourceRepoOwner,
+          sourceRepoName: item.sourceRepoName,
+          sourceIssueNumber: item.sourceIssueNumber,
+          sourceInstallationId: item.sourceInstallationId,
+          sourceAuthorRole: item.sourceAuthorRole || "NONE"
+        });
+      }
+
+      if (item.intervalMs) {
+        let nextMs = dueMs;
+        while (nextMs <= now) {
+          nextMs += item.intervalMs;
+        }
+        item.nextRunAt = new Date(nextMs).toISOString();
+        item.attempts = 0;
+      } else {
+        delete schedule[id];
+      }
+      changed = true;
+    } catch (err) {
+      app.log.warn(`Scheduled item ${id} failed: ${err.message}`);
+      item.attempts = (Number(item.attempts) || 0) + 1;
+      if (item.attempts >= 3) {
+        if (item.intervalMs) {
+          let nextMs = dueMs;
+          while (nextMs <= now) nextMs += item.intervalMs;
+          item.nextRunAt = new Date(nextMs).toISOString();
+          item.attempts = 0;
+        } else {
+          delete schedule[id];
+        }
+      }
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    await saveSchedule(schedule);
   }
 }
 
@@ -213,6 +288,7 @@ async function startBackgroundQueue(app) {
 
   while (true) {
     try {
+      await processDueSchedules(app);
       const todoList = await loadTodoList();
       
       const pendingTasks = Object.entries(todoList)
@@ -346,7 +422,7 @@ async function startBackgroundQueue(app) {
           let response = await callAIWithFallback({
             contents: conversationTurns, tools: boxyBackgroundTools, appLog: app.log
           });
-          recordThought(activityLog, response);
+          recordModelTurn(activityLog, response);
 
           while (loopCount < 150) {
             // If the model tried to just talk using text instead of calling a tool
@@ -368,7 +444,7 @@ async function startBackgroundQueue(app) {
                 response = await callAIWithFallback({
                   contents: conversationTurns, tools: boxyBackgroundTools, appLog: app.log
                 });
-                recordThought(activityLog, response);
+                recordModelTurn(activityLog, response);
                 
                 loopCount++;
                 continue;
@@ -413,7 +489,7 @@ async function startBackgroundQueue(app) {
             response = await callAIWithFallback({
               contents: conversationTurns, tools: boxyBackgroundTools, appLog: app.log
             });
-            recordThought(activityLog, response);
+            recordModelTurn(activityLog, response);
           }
         }
         const latestTodoList = await loadTodoList();
@@ -647,7 +723,7 @@ async function boxyCommentorIssue(context, app, startCodeReview) {
 
         However, these are only for AGENTS. They're for AI AGENTS ONLY. They are meant to prevent AI-generated code in the codebase. It does not apply to humnans. When a new issue is created or someone discusses an issue, do not assume they are asking YOU to do it (its just an issue) unless explicitly said.
         
-        Only refer to these when someone EXPLICITLY asks to write code. Just because someone proposes a new feature idea or other code changes does not mean you should tell them that the guidelines prevent you from doing this. Do NOT mention this unless someone EXPLICITLY asks to vibe-code!!!
+        Only refer to these when someone EXPLICITLY asks to write code. Just because someone proposes a new feature idea or other code changes does not mean you should tell them that the guidelines prevent you from doing this. Creating an issue with a feature idea doesn't mean they're asking you to code it. If they ping other users or a team (e.g. @omniblocks/coders) it does not mean they're asking YOU to do it. Do NOT mention this unless someone EXPLICITLY asks to vibe-code!!!
 
         # Reporting what you did
         Only ever say you did something if a tool call in THIS response actually did it and came back successful.
@@ -714,7 +790,7 @@ async function boxyCommentorIssue(context, app, startCodeReview) {
         tools: boxyWebhookTools,
         appLog: app.log
       });
-      recordThought(activityLog, response);
+      recordModelTurn(activityLog, response);
 let loopCount = 0;
       const MAX_LOOPS = 10;
       let hasReflected = false;
@@ -758,7 +834,7 @@ let loopCount = 0;
               tools: boxyWebhookTools,
               appLog: app.log
             });
-            recordThought(activityLog, response);
+            recordModelTurn(activityLog, response);
           } catch (e) {
             app.log.warn(`AI request failed after tool ${call.name}: ${e.message}; retrying once.`);
             await new Promise(resolve => setTimeout(resolve, 5000));
@@ -767,7 +843,7 @@ let loopCount = 0;
               tools: boxyWebhookTools,
               appLog: app.log
             });
-            recordThought(activityLog, response);
+            recordModelTurn(activityLog, response);
           }
 
           const finalTime = performance.now() - startTime;
@@ -784,7 +860,7 @@ let loopCount = 0;
             contents: conversationTurns,
             appLog: app.log
           });
-          recordThought(activityLog, response);
+          recordModelTurn(activityLog, response);
         }
         
         if (!response.text) {
@@ -812,7 +888,7 @@ let loopCount = 0;
           tools: boxyWebhookTools,
           appLog: app.log
         });
-        recordThought(activityLog, response);
+        recordModelTurn(activityLog, response);
         
       }
 
@@ -963,7 +1039,8 @@ export default (app, { addHandler }) => {
     }
   });
   app.on("workflow_run.completed", async (context) => {
-    app.log.info("WORKFLO RECEIVED NOW WAIT FOR IT TO FAIL MISERABLY or succeed unexpeectedly")
+    
+    app.log.info("Workflow received")
     handleWorkflowCompleted(context, app);
   });
 

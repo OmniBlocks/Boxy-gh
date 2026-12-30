@@ -261,7 +261,7 @@ export async function handleWorkflowCompleted(context, app, manual = false, manu
   const needsBigBrain = reviewState.needsBigBrain ?? true;
 
   try {
-    app.log.info(`Workflow finished for PR #${prNum}. Extracting artifacts... (needsBigBrain=${needsBigBrain})`);
+    app.log.info(`Workflow finished for PR #${prNum}! Starting review!!!!!!!!!!!!!!!!!!!!!!!!!!!`);
     let logsText = "No logs found.", screenshotsMarkdown = "";
     let livePreviewLink = "Not available for this repo.";
     const visionParts = [];

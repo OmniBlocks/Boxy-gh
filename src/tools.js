@@ -2,10 +2,10 @@ import { Type } from "@google/genai";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { labelIssue, issueCloseOrOpen } from "./index.js";
-import { loadNotebook, saveMemoryToFile, deleteMemoryFromFile, saveStickyNoteToFile, createTodoListItem, loadTodoList, saveTodoList, loadReviews, saveReviews, reviewKey } from "./fs.js";
+import { loadNotebook, saveMemoryToFile, deleteMemoryFromFile, saveStickyNoteToFile, createTodoListItem, loadTodoList, saveTodoList, loadReviews, saveReviews, reviewKey, loadSchedule, createScheduleEntry, deleteScheduleEntry} from "./fs.js";
 import { runCommandInBoxyContainer, sendStdinToBoxyContainer, waitCommandInBoxyContainer, killCommandInBoxyContainer, editFileInBoxyContainer } from "./container.js";
 import { executeSafely, redactSecrets } from "./safety_filter.js";
-import { buildRunDetailsBlock, insertRunDetailsSection, stripRunDetailsBlock } from "./comment_format.js";
+import { buildRunDetailsBlock, formatTokenUsage, insertRunDetailsSection, stripRunDetailsBlock } from "./comment_format.js";
 import { can, describeDenial } from "./permissions.js";
 import { hasFirecrawl, firecrawlSearch, firecrawlScrape } from "./firecrawl.js";
 
@@ -42,6 +42,27 @@ function isPublicAddress(address) {
     );
   }
   return false;
+}
+
+function parseRepeatIntervalMs(raw) {
+  if (!raw) return null;
+  const match = String(raw).trim().match(/^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks)$/i);
+  if (!match) {
+    throw new Error(`Invalid repeat_every value '${raw}'. Use e.g. '30m', '6h', '1d', '7d', or '2w'.`);
+  }
+  const amount = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  let multiplier = 60_000;
+  if (unit.startsWith("h")) multiplier = 3_600_000;
+  else if (unit.startsWith("d")) multiplier = 86_400_000;
+  else if (unit.startsWith("w")) multiplier = 604_800_000;
+
+  const ms = amount * multiplier;
+  const MIN_INTERVAL_MS = 30 * 60_000;
+  if (ms < MIN_INTERVAL_MS) {
+    throw new Error("Recurring interval must be at least 30 minutes ('30m').");
+  }
+  return ms;
 }
 
 async function validateWebUrl(value) {
@@ -631,6 +652,58 @@ const validateMermaidDeclaration = {
   },
 };
 
+const scheduleTaskDeclaration = {
+  name: "schedule_task",
+  description:
+    "Schedule a one-off reminder/task or a recurring job. Use mode 'reminder' to post a comment directly when due (requires issue or PR). Use mode 'task' to queue a full background task when due. Prefer 'delay_minutes' for relative times (e.g. 'in 3 days' = 4320) to avoid date math mistakes.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      title: { type: Type.STRING, description: "Short title for the reminder or recurring job." },
+      message: {
+        type: Type.STRING,
+        description: "For 'reminder': exact comment text to post (include @mentions if pinging someone). For 'task': full self-contained task description, just like you would write it for a todo list item."
+      },
+      mode: {
+        type: Type.STRING,
+        enum: ["reminder", "task"],
+        description: "'reminder' posts a direct comment; 'task' runs a full background task."
+      },
+      delay_minutes: {
+        type: Type.NUMBER,
+        description: "Optional minutes from now until the first run (e.g. 60 = 1 hour, 1440 = 1 day, 4320 = 3 days)."
+      },
+      run_at: {
+        type: Type.STRING,
+        description: "Optional ISO 8601 UTC timestamp for the first run (e.g. '2027-01-05T15:00:00Z')."
+      },
+      repeat_every: {
+        type: Type.STRING,
+        description: "Optional recurrence interval for recurring jobs (maintainers only), e.g. '1d', '7d', '2w' (minimum '30m', though you should keep them above 1 day to save resources)."
+      }
+    },
+    required: ["title", "message", "mode"]
+  }
+};
+
+const listScheduledTasksDeclaration = {
+  name: "list_scheduled_tasks",
+  description: "List all currently scheduled reminders and recurring jobs.",
+  parameters: { type: Type.OBJECT, properties: {} }
+};
+
+const cancelScheduledTaskDeclaration = {
+  name: "cancel_scheduled_task",
+  description: "Cancel a scheduled reminder or recurring job by its ID.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      id: { type: Type.STRING, description: "The ID of the scheduled item to cancel." }
+    },
+    required: ["id"]
+  }
+};
+
 export const boxyReviewTools = [
   readMemoryDeclaration,
   saveMemoryDeclaration,
@@ -735,21 +808,25 @@ function escapeTimelineHtml(text) {
     .replace(/>/g, "&gt;");
 }
 
-export function recordThought(activityLog, response) {
-  if (!Array.isArray(activityLog) || !response?.thought) return;
-  const trimmed = String(response.thought).trim();
-  if (!trimmed) return;
+export function recordModelTurn(activityLog, response) {
+  if (!Array.isArray(activityLog) || !response) return;
+  const usage = formatTokenUsage(response.usage);
+  const thought = String(response.thought || "").trim();
+  if (!usage && !thought) return;
 
   const MAX_THOUGHT_CHARS = 2500;
-  const safeThought = redactSecrets(
-    trimmed.length > MAX_THOUGHT_CHARS
-      ? trimmed.slice(0, MAX_THOUGHT_CHARS) + "\n... [thought truncated]"
-      : trimmed
-  );
+  const safeThought = thought
+    ? redactSecrets(
+      thought.length > MAX_THOUGHT_CHARS
+        ? thought.slice(0, MAX_THOUGHT_CHARS) + "\n... [thought truncated]"
+        : thought
+    )
+    : "";
 
   activityLog.push({
-    type: "thought",
+    type: "model",
     text: safeThought,
+    usage,
     elapsedSeconds: response.elapsedSeconds || null,
     model: response.model || null,
   });
@@ -761,22 +838,28 @@ export function recordThought(activityLog, response) {
 export function formatActivityLog(activityLog) {
   if (!activityLog || activityLog.length === 0) return "";
 
-  const toolCount = activityLog.filter(entry => entry.type !== "thought").length;
-  const thoughtCount = activityLog.filter(entry => entry.type === "thought").length;
+  const toolCount = activityLog.filter(entry => entry.type !== "model").length;
+  const modelTurnCount = activityLog.filter(entry => entry.type === "model").length;
+  const thoughtCount = activityLog.filter(entry => entry.type === "model" && entry.text).length;
 
-  if (toolCount === 0 && thoughtCount <= 1) return "";
+  if (toolCount === 0 && modelTurnCount <= 1) return "";
 
   const rendered = activityLog.map((entry, i) => {
-    if (entry.type === "thought") {
+    if (entry.type === "model") {
       const meta = [
         entry.elapsedSeconds ? `${entry.elapsedSeconds}s` : null,
         entry.model || null
       ].filter(Boolean).join(" • ");
-      const quoted = escapeTimelineHtml(entry.text)
-        .split("\n")
-        .map(line => `> ${line}`)
-        .join("\n");
-      return `**${i + 1}. 💭 Thought${meta ? ` (${meta})` : ""}**\n\n${quoted}`;
+      const sections = [];
+      if (entry.usage) sections.push(entry.usage);
+      if (entry.text) {
+        const quoted = escapeTimelineHtml(entry.text)
+          .split("\n")
+          .map(line => `> ${line}`)
+          .join("\n");
+        sections.push(`💭 Thought\n\n${quoted}`);
+      }
+      return `**${i + 1}. 🤖 Model turn${meta ? ` (${meta})` : ""}**\n\n${sections.join("\n\n")}`;
     }
 
     return `**${i + 1}. \`${entry.tool}\`**\n\nParams:\n\`\`\`json\n${entry.params}\n\`\`\`\n\nOutput:\n\`\`\`json\n${entry.output}\n\`\`\``;
@@ -801,6 +884,7 @@ export function formatActivityLog(activityLog) {
 
   const partsSummary = [];
   if (toolCount > 0) partsSummary.push(`${toolCount} tool call${toolCount === 1 ? "" : "s"}`);
+  if (modelTurnCount > 0) partsSummary.push(`${modelTurnCount} model turn${modelTurnCount === 1 ? "" : "s"}`);
   if (thoughtCount > 0) partsSummary.push(`${thoughtCount} thought${thoughtCount === 1 ? "" : "s"}`);
 
   return `<details>\n<summary>🔧 My tool activity log (${partsSummary.join(", ")})</summary>\n\n${body}\n\n</details>`;
@@ -1625,7 +1709,92 @@ export async function executeTool(call, context, app, activityLog, authorRole = 
         message: `Successfully reacted with '${reaction}' to comment ${comment_id}.`,
         reaction_id: data.id 
       };
-    } 
+    } else if (call.name === "schedule_task") {
+      if (!can(authorRole, "queueTasks")) {
+        toolResult = { error: describeDenial("queueTasks", authorRole) };
+      } else {
+        const repeatLabel = call.args.repeat_every ? String(call.args.repeat_every).trim() : null;
+        const intervalMs = repeatLabel ? parseRepeatIntervalMs(repeatLabel) : null;
+
+        if (intervalMs && !can(authorRole, "repeatingTasks")) {
+          toolResult = { error: "Permission denied: only maintainers can create recurring scheduled jobs." };
+        } else {
+          const mode = call.args.mode === "task" ? "task" : "reminder";
+          const sourceIssueNumber = context.payload?.issue?.number || context.payload?.pull_request?.number || context.issueNumber || null;
+          if (mode === "reminder" && !sourceIssueNumber) {
+            throw new Error("Creating a reminder requires an issue or PR to post the reminder comment on.");
+          }
+
+          let nextRunMs;
+          if (call.args.delay_minutes !== undefined && call.args.delay_minutes !== null) {
+            const mins = Number(call.args.delay_minutes);
+            if (!Number.isFinite(mins) || mins < 0) {
+              throw new Error("'delay_minutes' shouldn't be negative.");
+            }
+            nextRunMs = Date.now() + mins * 60_000;
+          } else if (call.args.run_at) {
+            const parsed = new Date(call.args.run_at);
+            if (Number.isNaN(parsed.getTime())) {
+              throw new Error(`Invalid ISO timestamp '${call.args.run_at}'.`);
+            }
+            nextRunMs = parsed.getTime();
+          } else if (intervalMs) {
+            nextRunMs = Date.now() + intervalMs;
+          } else {
+            throw new Error("Provide 'delay_minutes', 'run_at', or 'repeat_every'.");
+          }
+
+          const created = await createScheduleEntry({
+            title: String(call.args.title || "").slice(0, 120),
+            message: String(call.args.message || "").slice(0, 4000),
+            mode,
+            nextRunAt: new Date(nextRunMs).toISOString(),
+            intervalMs,
+            repeatLabel,
+            sourceRepoOwner: owner,
+            sourceRepoName: repo,
+            sourceIssueNumber,
+            sourceInstallationId: context.payload?.installation?.id || null,
+            sourceAuthorRole: authorRole,
+            createdBy: context.payload?.comment?.user?.login || context.payload?.issue?.user?.login || null
+          });
+
+          toolResult = {
+            status: "success",
+            id: created.id,
+            mode,
+            next_run_at: created.entry.nextRunAt,
+            repeat_every: repeatLabel,
+            message: `Scheduled '${created.entry.title}' (ID: ${created.id}) for ${created.entry.nextRunAt}${repeatLabel ? ` (repeats every ${repeatLabel})` : ""}.`
+          };
+        }
+      }
+    }
+    else if (call.name === "list_scheduled_tasks") {
+      const schedule = await loadSchedule();
+      const items = Object.entries(schedule)
+        .sort(([, a], [, b]) => new Date(a.nextRunAt) - new Date(b.nextRunAt))
+        .map(([id, item]) => ({
+          id,
+          title: item.title,
+          mode: item.mode,
+          next_run_at: item.nextRunAt,
+          repeat_every: item.repeatLabel,
+          repo: `${item.sourceRepoOwner || "unknown"}/${item.sourceRepoName || "unknown"}`,
+          issue_number: item.sourceIssueNumber
+        }));
+      toolResult = { count: items.length, items };
+    }
+    else if (call.name === "cancel_scheduled_task") {
+      if (!can(authorRole, "queueTasks")) {
+        toolResult = { error: describeDenial("queueTasks", authorRole) };
+      } else {
+        const deleted = await deleteScheduleEntry(call.args.id);
+        toolResult = deleted
+          ? { status: "success", message: `Canceled scheduled item '${call.args.id}'.` }
+          : { error: `Scheduled item '${call.args.id}' was not found.` };
+      }
+    }
     else {
       toolResult = { error: "Tool does not exist" };
     }

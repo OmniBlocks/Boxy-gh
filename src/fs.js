@@ -119,6 +119,55 @@ export async function loadTodoList() {
 export async function saveTodoList(todoList) {
   await writeJsonAtomic(TODO_LIST_FILE, todoList);
 }
+export async function loadSchedule() {
+  return readJsonOrInitUnlocked(SCHEDULE_FILE);
+}
+export async function saveSchedule(schedule) {
+  await writeJsonAtomic(SCHEDULE_FILE, schedule);
+}
+
+export async function createScheduleEntry(entry) {
+  return withFileLock(SCHEDULE_FILE, async () => {
+    const schedule = (await readJsonOrInitUnlocked(SCHEDULE_FILE)) || {};
+    if (Object.keys(schedule).length >= 25) {
+      throw new Error("Schedule is full (max 25 active items). Cancel an old one first.");
+    }
+    let idNum = Date.now();
+    while (Object.hasOwn(schedule, String(idNum))) {
+      idNum++;
+    }
+    const newId = String(idNum);
+    schedule[newId] = {
+      title: entry.title,
+      message: entry.message,
+      mode: entry.mode === "task" ? "task" : "reminder",
+      nextRunAt: entry.nextRunAt, 
+      intervalMs: entry.intervalMs || null,
+      repeatLabel: entry.repeatLabel || null,
+      sourceRepoOwner: entry.sourceRepoOwner || null,
+      sourceRepoName: entry.sourceRepoName || null,
+      sourceIssueNumber: entry.sourceIssueNumber || null,
+      sourceInstallationId: entry.sourceInstallationId || null,
+      sourceAuthorRole: entry.sourceAuthorRole || "NONE",
+      createdBy: entry.createdBy || null,
+      attempts: 0,
+      createdAt: new Date().toISOString()
+    };
+    await writeJsonAtomicUnlocked(SCHEDULE_FILE, schedule);
+    return { id: newId, entry: schedule[newId] };
+  });
+}
+export async function deleteScheduleEntry(id) {
+  return withFileLock(SCHEDULE_FILE, async () => {
+    const schedule = (await readJsonOrInitUnlocked(SCHEDULE_FILE)) || {};
+    if (!Object.hasOwn(schedule, String(id))) {
+      return false;
+    }
+    delete schedule[String(id)];
+    await writeJsonAtomicUnlocked(SCHEDULE_FILE, schedule);
+    return true;
+  });
+}
 
 export async function loadContainerMap() {
   return readJsonOrInitUnlocked(CONTAINERS_FILE);
@@ -133,3 +182,4 @@ export const TODO_LIST_FILE = path.resolve("./boxy_todo_list.json");
 export const REVIEWS_FILE = path.resolve("./boxy_reviews.json");
 export const REVERT_FILE = path.resolve("./boxy_revert_pending.json");
 export const CONTAINERS_FILE = path.resolve("./boxy_containers.json");
+export const SCHEDULE_FILE = path.resolve("./boxy_schedule.json");

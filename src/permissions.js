@@ -1,8 +1,8 @@
-export const LEVEL_ORDER = ["public", "community", "trusted"];
+export const LEVEL_ORDER = ["public", "community", "trusted", "maintainer", "admin"];
 
 const ROLE_LEVELS = {
-  OWNER: "trusted",
-  MEMBER: "trusted",
+  OWNER: "admin",
+  MEMBER: "maintainer",
   COLLABORATOR: "trusted",
   CONTRIBUTOR: "community",
   FIRST_TIME_CONTRIBUTOR: "community",
@@ -15,7 +15,8 @@ const CAPABILITY_DEFAULTS = {
   runCommands: "community",
   queueTasks: "community",
   fileIssues: "community",
-  useRepoCredentials: "trusted",
+  useRepoCredentials: "maintainer",
+  repeatingTasks: "maintainer",
 };
 
 const CAPABILITY_ENV = {
@@ -23,6 +24,7 @@ const CAPABILITY_ENV = {
   queueTasks: "BOXY_MIN_ROLE_TASKS",
   fileIssues: "BOXY_MIN_ROLE_ISSUES",
   useRepoCredentials: "BOXY_MIN_ROLE_CREDENTIALS",
+  repeatingTasks: "BOXY_MIN_ROLE_REPEATING",
 };
 
 export function resolvePermissionLevel(authorRole) {
@@ -50,6 +52,7 @@ const CAPABILITY_LABELS = {
   queueTasks: "add items to your to-do list",
   fileIssues: "file issues on GitHub",
   useRepoCredentials: "use your GitHub credentials",
+  repeatingTasks: "schedule recurring tasks",
 };
 
 export function describeDenial(capability, authorRole, env = process.env) {
