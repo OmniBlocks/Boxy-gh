@@ -113,6 +113,23 @@ export function sanitizeModelCommentText(text, elapsedSeconds, explicitReasoning
 
   return cleanedText ? `${details}\n\n${cleanedText}` : details;
 }
+export function extractReasoningText(text, explicitReasoning = null) {
+  const chunks = [];
+  if (explicitReasoning && String(explicitReasoning).trim()) {
+    chunks.push(String(explicitReasoning).trim());
+  }
+  const sourceText = text || "";
+  sourceText
+    .replace(/<think>([\s\S]*?)<\/think>/gi, (_, t) => {
+      if (t.trim()) chunks.push(t.trim());
+      return "";
+    })
+    .replace(/<think>([\s\S]*)$/gi, (_, t) => {
+      if (t.trim()) chunks.push(t.trim());
+      return "";
+    });
+  return chunks.join("\n\n").trim();
+}
 export function stripReasoningArtifacts(text) {
   return (text || "")
     .replace(/<think>([\s\S]*?)<\/think>/gi, "")
@@ -172,13 +189,35 @@ export function appendModelIdentification(text, model, usage) {
 
   return body ? `${runDetails}\n\n${body}` : runDetails;
 }
-export async function callAIWithFallback({ contents, tools, appLog, needsBigBrain = false, needsPedantic = false}) {
+function formatResponseText(text, elapsedSeconds, model, usage, includeExtendedDetails, explicitReasoning = null) {
+  if (!includeExtendedDetails) {
+    return text;
+  }
+  return appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds, explicitReasoning), model, usage);
+}
+export async function makeDecision({ input, questions }) {
+  const client = new GoogleGenAI({
+    apiKey: process.env.GEMINI_API_KEY,
+    httpOptions: { apiVersion: "v1beta" }
+  });
+
+  return client.decisions.create({
+    model: "gemini-decision-1",
+    input,
+    questions
+  });
+}
+
+export async function callAIWithFallback({ contents, tools, appLog, needsBigBrain = false, customModel = "", includeExtendedDetails = true }) {
   // needs big brain is optional param for when stronk models for thinking reviews or smth
 
   const providers = [    
     { name: "gemini-3.5-flash-lite", type: "google", model: "gemini-3.5-flash-lite", useBackup: false },
     { name: "gemini-3.1-flash-lite", type: "google", model: "gemini-3.1-flash-lite", useBackup: false },
-    { name: "novita-macaron-v1-tall", type: "novita", model: "mindai/macaron-v1-tall" },
+    { name: "ollama-gemma4-31b", type: "ollama", model: "gemma4:31b" },
+   { name: "novita-macaron-v1-tall", type: "novita", model: "mindai/macaron-v1-tall" },
+    { name: "ollama-gpt-oss-120b", type: "ollama", model: "gpt-oss:120b" },
+    { name: "ollama-gpt-oss-20b", type: "ollama", model: "gpt-oss:20b" },
     { name: "novita-deepseek-v3.1", type: "novita", model: "deepseek/deepseek-v3.1" },
     { name: "novita-glm-4.5", type: "novita", model: "zai-org/glm-4.5" },
     { name: "novita-llama-3.3-70b", type: "novita", model: "meta-llama/llama-3.3-70b-instruct" },
@@ -198,8 +237,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
     { name: "pollinations-kimi-k2.7-code", type: "pollinations", model: "sharktide/inferenceport-ai-kimi-k2.7-code" },    
     { name: "pollinations-kimi-2.5", type: "pollinations", model: "sharktide/inferenceport-ai-kimi-k2.5" },
     { name: "pollinations-step-flash-3.5", type: "pollinations", model: "Spit-fires/step-3.5-flash-free" },
-    { name: "groq-llama-3.3-70b-versatile", type: "groq", model: "llama-3.3-70b-versatile", useBackup: false },
-    { name: "groq-llama-3.1-8b-instant", type: "groq", model: "llama-3.1-8b-instant", useBackup: false },
+    { name: "groq-openai/gpt-oss-safeguard-20b", type: "groq", model: "openai/gpt-oss-safeguard-20b", useBackup: false },
     /*{ name: "openrouter-nemotron-3-super", type: "openrouter", model: "nvidia/nemotron-3-super-120b-a12b:free" },
     { name: "openrouter-qwen-coder", type: "openrouter", model: "qwen/qwen3-coder:free" },
     { name: "openrouter-gemma-4-31b-a4b-it", type: "openrouter", model: "google/gemma-4-31b-it:free" },*/
@@ -209,16 +247,24 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
     { name: "command-a-plus-05-2026", type: "cohere", model: "command-a-plus-05-2026", useBackup: false },
     //{ name: "hyperbolic-llama-3.3-70b", type: "hyperbolic", model: "meta-llama/Llama-3.3-70B-Instruct" },
     //{ name: "siliconflow-qwen-2.5-72b", type: "siliconflow", model: "Qwen/Qwen2.5-72B-Instruct" }
+    { name: "gemini-4-hydrogen", type:"google", model: "gemini-4-hydrogen", useBackup: false},
+    { name: "gemini-helium", type:"google", model: "gemini-helium", useBackup: false},
+    { name: "gemini-3.8-flash", type:"google", model: "gemini-3.8-flash", useBackup: false}
   ];
 
   const bigBrainProviders = [
+    { name: "gemini-helium", type:"google", model: "gemini-helium", useBackup: false},
+    { name: "gemini-4-hydrogen", type:"google", model: "gemini-4-hydrogen", useBackup: false},
+    { name: "gemini-3.8-flash", type:"google", model: "gemini-3.8-flash", useBackup: false},
+    { name: "gemini-helium-backup", type:"google", model: "gemini-helium", useBackup: true},
+    { name: "gemini-4-hydrogen-backup", type:"google", model: "gemini-4-hydrogen", useBackup: true},
+    { name: "gemini-3.8-flash-backup", type:"google", model: "gemini-3.8-flash", useBackup: true},
     { name: "gemini-3.5-flash-lite", type: "google", model: "gemini-3.5-flash-lite", useBackup: false },
     { name: "gemini-3.5-flash-lite-backup", type: "google", model: "gemini-3.5-flash-lite", useBackup: true },
-    { name: "gemini-3.1-flash-lite", type: "google", model: "gemini-3.5-flash-lite", useBackup: false },
+    { name: "gemini-3.1-flash-lite", type: "google", model: "gemini-3.1-flash-lite", useBackup: false },
     { name: "mistral-large", type: "mistral", model: "mistral-large-latest", useBackup: false },
     { name: "gemma-4-31b-it", type: "google", model: "gemma-4-31b-it", useBackup: false },
     { name: "gemini-3.6-flash", type: "google", model: "gemini-3.6-flash", useBackup: false },
-    { name: "gemini-3.5-flash-lite-backup", type: "google", model: "gemini-3.5-flash-lite", useBackup: true },
     { name: "gemma-4-31b-it-backup", type: "google", model: "gemma-4-31b-it", useBackup: true },
     { name: "gemini-3.6-flash-backup", type: "google", model: "gemini-3.6-flash", useBackup: true }
 
@@ -235,7 +281,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
     ? pedanticProviders 
     : providers;
   
-  const providersToUse = filterProviders(allProviders);
+  const allProviders = needsBigBrain ? bigBrainProviders : providers;
+  let providersToUse = filterProviders(allProviders);
 
   const skippedCount = allProviders.length - providersToUse.length;
   if (skippedCount > 0 && appLog) {
@@ -245,12 +292,19 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
   if (providersToUse.length === 0) {
     throw new Error("No AI providers are enabled. Check BOXY_ENABLED_PROVIDERS / BOXY_DISABLED_PROVIDERS.");
   }
+   if (customModel && typeof customModel === "string" && customModel.trim() !== "") {
+    const target = customModel.trim();
+    providersToUse = providersToUse.filter(p => p.model === target || p.name === target);
+    if (providersToUse.length === 0) {
+      throw new Error(`No provider supports custom model "${target}".`);
+    }
+  }
 
   let errorsForLog = [];
 
   for (const provider of providersToUse) {
     // log provider and model regardless of failure so i can know what stupid model the script is calling
- 
+     
     const startTime = Date.now();
     try {
       appLog && appLog.info(`Currently trying: ${provider.name} with model: ${provider.model}`);
@@ -276,7 +330,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         if (toolList.length === 0) {
           toolList = undefined;
         }
-        let thinkingLvl = "minimal";
+        let thinkingLvl = "low";
+
 
        
         const config = {
@@ -316,15 +371,17 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
           if (content && content.role === "model" && Array.isArray(content.parts)) {
             const parts = content.parts.map(part => {
               if (part && part.functionCall) {
-                const sig = part.functionCall.thoughtSignature || part.functionCall.thought_signature || part.thoughtSignature || "";
-                return {
-                  ...part,
-                  functionCall: {
-                    ...part.functionCall,
-                    thoughtSignature: sig,
-                    thought_signature: sig
-                  }
-                };
+                const sig = part.functionCall.thoughtSignature || part.functionCall.thought_signature || part.thoughtSignature;
+                if (sig) {
+                  return {
+                    ...part,
+                    functionCall: {
+                      ...part.functionCall,
+                      thoughtSignature: sig,
+                      thought_signature: sig
+                    }
+                  };
+                }
               }
               return part;
             });
@@ -366,6 +423,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
             answerText += part.text;
           }
         }
+        const rawAnswerText = answerText;
 
         let extraText = "";
         for (const part of parts) {
@@ -409,7 +467,14 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(formatGoogleCommentText(parts, elapsedSeconds), provider.model, response.usageMetadata);
+        const thought = parts
+          .filter(part => part && part.thought && part.text)
+          .map(part => part.text.trim())
+          .filter(Boolean)
+          .join("\n\n");
+        const formattedText = includeExtendedDetails
+          ? appendModelIdentification(formatGoogleCommentText(parts, elapsedSeconds), provider.model, response.usageMetadata)
+          : rawAnswerText;
 
         return {
           functionCalls,
@@ -421,7 +486,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               }
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: response.usageMetadata || null
         };
       }
       if (provider.type === "cerebras") {
@@ -447,7 +516,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const text = message.content || "";
         throwIfEmptyModelResponse(text, `Cerebras provider ${provider.name}`);
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds), provider.model, response.usage);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, response.usage, includeExtendedDetails);
 
         const contextText = stripReasoningArtifacts(text);
 
@@ -461,7 +531,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               }
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: response.usage || null
         };
       } 
       if (provider.type === "groq") {
@@ -526,7 +600,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds), provider.model, response.usage);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, response.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -542,7 +617,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: response.usage || null
         };
       }
 
@@ -574,7 +653,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const res = await fetch("https://api.cohere.ai/compatibility/v1/chat/completions", {
           method: "POST",
           headers,
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
         });
 
         if (!res.ok) {
@@ -623,11 +703,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = sanitizeModelCommentText(text, elapsedSeconds);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
-        const finalText = appendModelIdentification(formattedText, provider.model, data.usage);
+        const finalText = formatResponseText(text, elapsedSeconds, provider.model, data.usage, includeExtendedDetails);
 
         return {
           functionCalls,
@@ -640,7 +720,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: finalText
+          text: finalText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
         };
       }
 
@@ -668,7 +752,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const res = await fetch("https://api.mistral.ai/v1/chat/completions", {
           method: "POST",
           headers,
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
         });
 
         if (!res.ok) {
@@ -716,7 +801,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds), provider.model, data.usage);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -732,7 +818,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
         };
       }
 
@@ -801,7 +891,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds), provider.model, response.usage);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, response.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -817,7 +908,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: response.usage || null
         };
       }
 
@@ -845,7 +940,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const res = await fetch("https://api.hyperbolic.xyz/v1/chat/completions", {
           method: "POST",
           headers,
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
         });
 
         if (!res.ok) {
@@ -893,7 +989,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds), provider.model, data.usage);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -909,7 +1006,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
         };
       }
 
@@ -937,7 +1038,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const res = await fetch("https://api.siliconflow.cn/v1/chat/completions", {
           method: "POST",
           headers,
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
         });
 
         if (!res.ok) {
@@ -985,7 +1087,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds), provider.model, data.usage);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data.usage, includeExtendedDetails);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -1001,7 +1104,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
         };
       }
 
@@ -1031,7 +1138,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const res = await fetch("https://api.novita.ai/openai/v1/chat/completions", {
           method: "POST",
           headers,
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
         });
 
         if (!res.ok) {
@@ -1080,7 +1188,8 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = appendModelIdentification(sanitizeModelCommentText(text, elapsedSeconds, reasoning), provider.model, data.usage);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data.usage, includeExtendedDetails, reasoning);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
@@ -1096,7 +1205,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: formattedText
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
         };
       }
 
@@ -1117,15 +1230,15 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const headers = {
-          "Content-Type": "application/json"
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${process.env.POLLINATIONS_API_KEY || "any"}`
         };
-        const pollKey = process.env.POLLINATIONS_API_KEY || "any";
-        headers["Authorization"] = `Bearer ${pollKey}`;
 
         const res = await fetch("https://gen.pollinations.ai/v1/chat/completions", {
           method: "POST",
           headers,
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
         });
 
         if (!res.ok) {
@@ -1137,12 +1250,17 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         const message = choice?.message;
 
         if (!message) {
-          throw new Error("Empty choice content received");
+          throw new Error("Empty choice content received from Pollinations");
         }
 
         const text = message.content || "";
+        const reasoning = message.reasoning_content || null;
         const functionCalls = [];
         const parts = [];
+
+        if (text.includes("If this isn’t your Pollinations account")) {
+          throw new Error(text);
+        }
 
         if (message.tool_calls && message.tool_calls.length > 0) {
           for (const tc of message.tool_calls) {
@@ -1173,11 +1291,11 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
         }
 
         const elapsedSeconds = getElapsedSeconds(startTime);
-        const formattedText = sanitizeModelCommentText(text, elapsedSeconds);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data?.usage, includeExtendedDetails, reasoning);
         const contextParts = parts.map(part => (
           part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
         ));
-        const textWithHeader = appendModelIdentification(`${formattedText}\n\n*<sub>Used ${provider.name}</sub>*`, provider.model, data.usage);
 
         return {
           functionCalls,
@@ -1190,7 +1308,215 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
               finishReason: choice.finish_reason === "stop" ? "STOP" : (choice.finish_reason === "tool_calls" ? "STOP" : choice.finish_reason)
             }
           ],
-          text: textWithHeader
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
+        }; 
+      } 
+      if (provider.type === "ollama") {
+        if (!process.env.OLLAMA_API_KEY) {
+          continue;
+        }
+
+        const messages = convertContentsToMessages(contents);
+        const body = {
+          model: provider.model,
+          messages: messages
+        };
+
+        if (tools && tools.length > 0) {
+          body.tools = reformatToolSchema(tools);
+          body.tool_choice = "auto";
+        }
+
+        const headers = {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${process.env.OLLAMA_API_KEY}`
+        };
+
+        const res = await fetch("https://ollama.com/v1/chat/completions", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
+        });
+
+        if (!res.ok) {
+          throw new Error(`Ollama Cloud Status ${res.status}: ${await res.text()}`);
+        }
+
+        const data = await res.json();
+        const choice = data.choices?.[0];
+        const message = choice?.message;
+
+        if (!message) {
+          throw new Error("Empty choice content received from Ollama Cloud API");
+        }
+
+        const text = message.content || "";
+        const reasoning = message.reasoning_content || null;
+        const functionCalls = [];
+        const parts = [];
+
+        if (message.tool_calls && message.tool_calls.length > 0) {
+          for (const tc of message.tool_calls) {
+            if (tc.type === "function") {
+              let parsedArgs = {};
+              try {
+                parsedArgs = typeof tc.function.arguments === "string"
+                  ? JSON.parse(tc.function.arguments)
+                  : tc.function.arguments;
+              } catch (e) {
+                parsedArgs = tc.function.arguments;
+              }
+              const fc = {
+                name: tc.function.name,
+                args: parsedArgs,
+                id: tc.id
+              };
+              functionCalls.push(fc);
+              parts.push({ functionCall: fc });
+            }
+          }
+        } else {
+          parts.push({ text });
+        }
+
+        if (functionCalls.length === 0) {
+          throwIfEmptyModelResponse(text, `Ollama provider ${provider.name}`);
+        }
+
+        const elapsedSeconds = getElapsedSeconds(startTime);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data?.usage, includeExtendedDetails, reasoning);
+        const contextParts = parts.map(part => (
+          part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
+        ));
+
+        return {
+          functionCalls,
+          candidates: [
+            {
+              content: {
+                role: "model",
+                parts: contextParts
+              },
+              finishReason: choice.finish_reason === "stop" || choice.finish_reason === "tool_calls" 
+                ? "STOP" 
+                : choice.finish_reason
+            }
+          ],
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
+        };
+      }
+  
+      if (provider.type === "omniblocks") {
+        // unlike the other providers, omniblocks needs two credentials in .env, which are OMNIBLOCKS_AI_ID and OMNIBLOCKS_AI_SECRET
+        const ObAiId = process.env.OMNIBLOCKS_AI_ID;
+        const ObAiSecret = process.env.OMNIBLOCKS_AI_SECRET;
+        if (!ObAiId || !ObAiSecret) {
+          continue;
+        }
+        const messages = convertContentsToMessages(contents);
+        const body = {
+          model: provider.model,
+          messages: messages
+        };
+
+        if (tools && tools.length > 0) {
+          body.tools = reformatToolSchema(tools);
+          body.tool_choice = "auto";
+        }
+
+        const headers = {
+          "Content-Type": "application/json"
+        };
+        headers["CF-Access-Client-ID"] = ObAiId;
+        headers["CF-Access-Client-Secret"] = ObAiSecret;
+        headers["Authorization"] = "Bearer ollama"; // just in case its probably not necessary though
+        // after that we can just call it like any other OpenAI compatible API
+        const res = await fetch("https://ai.omniblocks.org/v1/chat/completions", {
+          method: "POST",
+          headers: headers,
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(90000)
+        });
+        if (!res.ok) {
+          throw new Error(`Omniblocks Status ${res.status}: ${await res.text()}`);
+        }
+
+        const data = await res.json();
+        const choice = data.choices?.[0];
+        const message = choice?.message;
+
+        if (!message) {
+          throw new Error("Empty choice content received from OmniBlocks API");
+        }
+
+        const text = message.content || "";
+        const reasoning = message.reasoning_content || null;
+        const functionCalls = [];
+        const parts = [];
+
+        if (message.tool_calls && message.tool_calls.length > 0) {
+          for (const tc of message.tool_calls) {
+            if (tc.type === "function") {
+              let parsedArgs = {};
+              try {
+                parsedArgs = typeof tc.function.arguments === "string"
+                  ? JSON.parse(tc.function.arguments)
+                  : tc.function.arguments;
+              } catch (e) {
+                parsedArgs = tc.function.arguments;
+              }
+              const fc = {
+                name: tc.function.name,
+                args: parsedArgs,
+                id: tc.id
+              };
+              functionCalls.push(fc);
+              parts.push({ functionCall: fc });
+            }
+          }
+        } else {
+          parts.push({ text });
+        }
+
+        if (functionCalls.length === 0) {
+          throwIfEmptyModelResponse(text, `OmniBlocks provider ${provider.name}`);
+        }
+
+        const elapsedSeconds = getElapsedSeconds(startTime);
+        const thought = extractReasoningText(text, typeof reasoning !== "undefined" ? reasoning : null);
+        const formattedText = formatResponseText(text, elapsedSeconds, provider.model, data?.usage, includeExtendedDetails, reasoning);
+        const contextParts = parts.map(part => (
+          part.text ? { ...part, text: stripReasoningArtifacts(part.text) } : part
+        ));
+
+        return {
+          functionCalls,
+          candidates: [
+            {
+              content: {
+                role: "model",
+                parts: contextParts
+              },
+              finishReason: choice.finish_reason === "stop" || choice.finish_reason === "tool_calls" 
+                ? "STOP" 
+                : choice.finish_reason
+            }
+          ],
+          text: formattedText,
+          thought,
+          elapsedSeconds,
+          model: provider.model,
+          usage: data?.usage || null
         };
       }
     } catch (err) {
@@ -1201,7 +1527,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
       errorsForLog.push(` Provider ${provider.name} failed. Error: ${redactSecrets(err.message)}`); // Paranoia be like...
 
       if (err.message?.includes("429") || err.message?.includes("RESOURCE_EXHAUSTED")) {
-        const nextProvider = providers[providers.indexOf(provider) + 1];
+        const nextProvider = providersToUse[providersToUse.indexOf(provider) + 1];
         if (provider.type === nextProvider?.type) {
           // we only want to wait if the next provider is the same type, otherwise it's not like we're spamming the api,
           // meaning we can skip and try the other provider immediately
@@ -1210,6 +1536,7 @@ export async function callAIWithFallback({ contents, tools, appLog, needsBigBrai
       }
     }
   }
+  
 
   throw new Error(`All AI providers failed. Errors:\n${errorsForLog.length ? errorsForLog.join('\n') : "Unknown! You probably didn't provide any API keys."}`);
 }

@@ -6,7 +6,7 @@ import { loadTodoList, loadReviews, loadContainerMap, saveContainerMap } from ".
 const execFileAsync = promisify(execFile);
 
 const SSH_HOST = process.env.BOXY_SSH_HOST;
-const SSH_PORT = process.env.BOXY_SSH_PORT || "22";
+const SSH_PORT = process.env.BOXY_SSH_PORT || "2222";
 const SSH_USER = process.env.BOXY_SSH_USER;
 const SSH_PASSWORD = process.env.BOXY_SSH_PASSWORD;
 const REMOTE_BASE = process.env.BOXY_REMOTE_WORKSPACE || `/home/${SSH_USER}/boxy-workspace`;
