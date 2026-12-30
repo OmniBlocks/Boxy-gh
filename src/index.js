@@ -458,29 +458,53 @@ async function startBackgroundQueue(app) {
             await new Promise(resolve => setTimeout(resolve, 2500));
 
             loopCount++;
-            const call = response.functionCalls[0];
+            const modelContent = response.candidates?.[0]?.content;
+            const fcParts = (modelContent?.parts || []).filter(part => part?.functionCall);
+            const calls = fcParts.length ? fcParts.map(part => part.functionCall) : response.functionCalls;
+            if (!calls || calls.length === 0) continue;
+
+            loopCount += calls.length;
             await updateStatusComment({
               status: "working",
               step: loopCount,
-              currentCall: call
+              currentCall: calls[0]
             });
 
-            if (call.name === "create_comment" && call.args?.body) {
-              call.args.body = prependActivityLog(call.args.body, activityLog);
-            }
-
-            const toolResult = await executeTool(call, bgContext, app, activityLog, task.sourceAuthorRole || "NONE");
-
-            if (
-              call.name === "create_comment" &&
-              !toolResult?.error &&
-              Number(call.args?.issue_number) === Number(taskIssueNumber)
-            ) {
-              finalReportPosted = true;
-            }
-            conversationTurns.push(response.candidates[0].content);
             const responseParts = [];
-            handleToolResultForTurn(call, toolResult, responseParts, imageState);
+            let inspectedImageThisTurn = false;
+            for (let i = 0; i < calls.length; i++) {
+              const call = calls[i];
+              if (!call.id) call.id = `call_${loopCount}_${i}_${Date.now()}`;
+
+              if (call.name === "inspect_image" && inspectedImageThisTurn) {
+                responseParts.push({
+                  functionResponse: {
+                    name: call.name,
+                    response: { error: "Only 1 image can be inspected per turn. Inspect this image first before loading another." },
+                    id: call.id
+                  }
+                });
+                continue;
+              }
+              if (call.name === "inspect_image") inspectedImageThisTurn = true;
+
+              if (call.name === "create_comment" && call.args?.body) {
+                call.args.body = prependActivityLog(call.args.body, activityLog);
+              }
+
+              const toolResult = await executeTool(call, bgContext, app, activityLog, task.sourceAuthorRole || "NONE");
+
+              if (
+                call.name === "create_comment" &&
+                !toolResult?.error &&
+                Number(call.args?.issue_number) === Number(taskIssueNumber)
+              ) {
+                finalReportPosted = true;
+              }
+              handleToolResultForTurn(call, toolResult, responseParts, imageState);
+            }
+
+            if (modelContent) conversationTurns.push(modelContent);
             conversationTurns.push({
               role: "user",
               parts: responseParts
@@ -797,35 +821,57 @@ let loopCount = 0;
       app.log.info(conversationTurns);
 
       while (true) { 
-        while (response.functionCalls && response.functionCalls.length > 0 && loopCount < MAX_LOOPS) {     
+        while (response.functionCalls && response.functionCalls.length > 0 && loopCount < MAX_LOOPS) {
           const startTime = performance.now();
-          loopCount++;
-          const call = response.functionCalls[0];
-          app.log.info(`Boxy requested tool: ${call.name} with args: ${JSON.stringify(call.args)}`);
+          const modelContent = response.candidates?.[0]?.content;
+          const fcParts = (modelContent?.parts || []).filter(part => part?.functionCall);
+          const calls = fcParts.length ? fcParts.map(part => part.functionCall) : response.functionCalls;
+          if (!calls || calls.length === 0) break;
 
-          const toolResult = await executeTool(call, context, app, activityLog, authorRole);
-
-          conversationTurns.push(response.candidates[0].content);
+          const previousLoopCount = loopCount;
+          loopCount += calls.length;
           const responseParts = [];
-          handleToolResultForTurn(call, toolResult, responseParts, imageState);
+          let inspectedImageThisTurn = false;
 
-          if (loopCount == 8) {
-            conversationTurns.push({
-              role: "user",
-              parts: [{ text: "(system) You have made 8 tool calls in a row. Are you sure this isn't something best to be saved for later in the todo list? " }]
-            });
-          }
-          if (loopCount >= 9) {
-            conversationTurns.push({
-              role: "user",
-              parts: [{ text: "(system) You have made over 9 tool calls in a row. You only have 1 left before you hit the limit! " }]
-            });
+          for (let i = 0; i < calls.length; i++) {
+            const call = calls[i];
+            if (!call.id) call.id = `call_${loopCount}_${i}_${Date.now()}`;
+
+            if (call.name === "inspect_image" && inspectedImageThisTurn) {
+              responseParts.push({
+                functionResponse: {
+                  name: call.name,
+                  response: { error: "Only 1 image can be inspected per turn. Inspect this image first before loading another." },
+                  id: call.id
+                }
+              });
+              continue;
+            }
+            if (call.name === "inspect_image") inspectedImageThisTurn = true;
+
+            app.log.info(`Boxy requested tool: ${call.name} with args: ${JSON.stringify(call.args)}`);
+            const toolResult = await executeTool(call, context, app, activityLog, authorRole);
+            handleToolResultForTurn(call, toolResult, responseParts, imageState);
           }
 
+          if (modelContent) conversationTurns.push(modelContent);
           conversationTurns.push({
             role: "user",
             parts: responseParts
           });
+
+          if (previousLoopCount < 8 && loopCount >= 8) {
+            conversationTurns.push({
+              role: "user",
+              parts: [{ text: "(system) You have made 8 turns in a row. Are you sure this isn't something best to be saved for later in the todo list? " }]
+            });
+          }
+          if (previousLoopCount < 9 && loopCount >= 9) {
+            conversationTurns.push({
+              role: "user",
+              parts: [{ text: "(system) You have made over 9 turns in a row. You only have 1 left before you hit the limit! " }]
+            });
+          }
 
           app.log.info("Sending tool results back to Gemini...");
           try {
@@ -836,7 +882,7 @@ let loopCount = 0;
             });
             recordModelTurn(activityLog, response);
           } catch (e) {
-            app.log.warn(`AI request failed after tool ${call.name}: ${e.message}; retrying once.`);
+            app.log.warn(`AI request failed after tool batch: ${e.message}; retrying once.`);
             await new Promise(resolve => setTimeout(resolve, 5000));
             response = await callAIWithFallback({
               contents: conversationTurns,
@@ -848,19 +894,6 @@ let loopCount = 0;
 
           const finalTime = performance.now() - startTime;
           if (finalTime < 500) await new Promise(resolve => setTimeout(resolve, 500 - finalTime));
-        }
-        
-        if (!response.text && response.functionCalls && response.functionCalls.length > 0) {
-          conversationTurns.push(response.candidates[0].content);
-          conversationTurns.push({
-            role: "user",
-            parts: [{ text: "(system) You've hit the tool call limit for this turn and cannot make any more tool calls right now. Wrap up with a final text reply summarizing what you did and what's left (use the to-do list if there's more to do)." }]
-          });
-          response = await callAIWithFallback({
-            contents: conversationTurns,
-            appLog: app.log
-          });
-          recordModelTurn(activityLog, response);
         }
         
         if (!response.text) {
